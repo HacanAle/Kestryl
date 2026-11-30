@@ -186,7 +186,7 @@ Every block is a Windows Firewall rule in the group **Kestryl**. Blocks keep wor
 | **Block IP / range** | No program can reach that address any more. |
 | **Block site** | The site's addresses are blocked. Kestryl adds new addresses as DNS answers show up, while it's running. Big sites share servers (CDNs), so this can also block other sites. |
 | **Script lockdown** | Blocks network access for PowerShell (5 and 7), wscript/cscript, mshta, certutil, bitsadmin, regsvr32, rundll32, hh, cmstp, WMIC, MSBuild, InstallUtil, RegAsm and RegSvcs (32- and 64-bit). Malware relies on these; normal people rarely need them online. |
-| **Cut off internet** | Sets the firewall default for outgoing traffic to Block, for emergencies. **Restore internet** undoes it. Parts of Windows with their own allow rules can still connect. |
+| **Cut off internet** | For emergencies: every program is cut off from the network and its open IPv4 TCP connections are closed (name lookups, DHCP and Kestryl keep working). **Restore** undoes it, and so do quitting Kestryl and restarting the PC: it uses a temporary Windows Filtering Platform session, like *Only one program online*, so it can never leave the PC offline. (Up to 1.9.1 it set Windows Firewall's default for outgoing traffic to Block, which stayed on after restarts. If Kestryl finds Windows Firewall set like that, it says so at start and **Restore** sets it back.) |
 
 Remove any rule on the Blocking tab.
 

@@ -297,7 +297,7 @@ pub fn data(eng: &Shared) -> Value {
         "now": now, "mode": e.mode, "up": e.up, "down": e.down, "history": snap["history"],
         "unread": snap["unread"], "unread_high": snap["unread_high"],
         "day": { "high": count(3), "med": count(2), "low": count(1) },
-        "health": e.health, "cut_off": e.cut_off, "decrypt": crate::decrypt::current().is_some(),
+        "health": e.health, "cut_off": e.cut_off || e.cut, "decrypt": crate::decrypt::current().is_some(),
         "only": e.only.as_ref().map(|o| json!({ "name": o.name, "until": o.until })),
         "ask": e.cfg.ask.on, "adblock": e.cfg.adblock.on && e.cfg.adblock.paused_until <= now, "adblock_names": e.adblock_names,
         "procs": procs, "alerts": alerts, "today": crate::history::summary(&e.today), "usage": usage,

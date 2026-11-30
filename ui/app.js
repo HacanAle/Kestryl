@@ -76,6 +76,8 @@ const RULES = {
   ask_connect: 'New programs asking to go online',
   data_limit: 'Data limits',
   only_app: 'Only one program online',
+  block_shared: 'Shared addresses left out of a website block',
+  fw_cut_off: 'Windows Firewall blocking everything outgoing',
   new_device: 'New devices on your network',
 };
 // Ports for incoming connections in History (the live tables get the name from Kestryl).
@@ -327,7 +329,8 @@ function renderTop() {
   if (!full && s.mode === 'limited' && !s.elevated) b.push(`<div class="banner">Limited mode only sees which programs hold TCP connections. Byte counts, UDP, DNS names, upload alerts and blocking need administrator rights.</div>`);
   if (s.etw_error) b.push(`<div class="banner bad">Kernel network tracing could not start: ${esc(s.etw_error)}</div>`);
   if (s.health && s.health.net === false) b.push(`<div class="banner bad"><b>Network monitoring was stopped by another program.</b> Kestryl is restarting it; see Alerts.</div>`);
-  if (state.rules && state.rules.cut_off) b.push(`<div class="banner bad"><b>Internet is cut off.</b> Programs cannot connect until you restore it.</div>`);
+  if (s.cut) b.push(`<div class="banner bad"><b>Internet is cut off.</b> Programs cannot connect until you press Restore, quit Kestryl or restart the PC.</div>`);
+  else if (state.rules && state.rules.cut_off) b.push(`<div class="banner bad"><span><b>Windows Firewall blocks programs from going online.</b> Its default for outgoing connections is Block (the Cut off of Kestryl 1.9.1 and earlier stayed on like this after restarts).</span><div class="grow"></div><button class="btn sm" data-bn="fw-restore">Restore</button></div>`);
   if (s.only) b.push(`<div class="banner bad"><i class="ic">&#xE72E;</i><span><b>Only ${esc(s.only.name)}${s.only.dirs && s.only.dirs.length ? ' and its folder' : ''}</b> can go online. Every other program is cut off${s.only.until ? `, for <b class="num" id="bn-only"></b> more` : ' until you end it'}.</span><div class="grow"></div><button class="btn sm" data-bn="only-end">End now</button></div>`);
   if (s.ask_pending) b.push(`<div class="banner warn"><span><b>${s.ask_pending === 1 ? 'A new program is' : s.ask_pending + ' new programs are'} waiting to go online.</b> Ask before connecting holds ${s.ask_pending === 1 ? 'it' : 'them'} back until you answer.</span><div class="grow"></div><button class="btn sm" data-bn="ask">Answer</button></div>`);
   if (state.rules && state.rules.firewall_off.length) b.push(`<div class="banner warn">Windows Firewall is off for ${esc(state.rules.firewall_off.join(', '))}, so blocks don't apply there.</div>`);
@@ -339,7 +342,7 @@ function renderTop() {
   const cnt = $('#alert-count');
   cnt.textContent = s.unread ? (s.unread > 99 ? '99+' : s.unread) : '';
   cnt.className = 'b' + (s.unread_high ? ' hot' : '');
-  const cut = state.rules && state.rules.cut_off;
+  const cut = isCut();
   const cb = $('#cutoff');
   const lbl = cut ? 'Restore' : 'Cut off';
   if (cb.lastElementChild.textContent !== lbl) cb.lastElementChild.textContent = lbl;
@@ -355,13 +358,24 @@ $('#banners').onclick = async e => {
   if (b.dataset.bn === 'open') switchTab('decrypt');
   if (b.dataset.bn === 'stop' && (await act('decrypt_stop', {}, b))) { tick(); if (state.tab === 'decrypt') loadDecrypt(); }
   if (b.dataset.bn === 'only-end' && (await act('only_stop', {}, b))) { tick(); loadRules(); }
+  if (b.dataset.bn === 'fw-restore') restoreInternet(b);
   if (b.dataset.bn === 'ask') { switchTab('settings'); setTimeout(() => { const el = $('#set-ask'); if (el) el.scrollIntoView({ block: 'start' }); }, 80); }
 };
 
+// Kestryl's own Cut off (ends with Kestryl or a restart), or Windows Firewall set to block
+// everything outgoing (the Cut off of 1.9.1 and earlier, which stayed on through restarts).
+const isCut = () => !!((state.snap && state.snap.cut) || (state.rules && state.rules.cut_off));
+
+async function restoreInternet(btn) {
+  const fw = state.rules && state.rules.cut_off;
+  if (fw && !(state.snap && state.snap.cut) && !(await ask('Let programs go online again?', 'Windows Firewall\'s default for outgoing connections is Block, so only programs with their own allow rule can connect. Kestryl sets it back to Windows\' default (allow). Your blocks stay.', 'Restore'))) return;
+  if (await act('set_cutoff', { on: false }, btn)) { tick(); loadRules(); }
+}
+
 $('#cutoff').onclick = async e => {
-  const on = !(state.rules && state.rules.cut_off);
-  if (on && !(await ask('Cut off the internet?', 'Every program is blocked from opening new network connections (Windows Firewall default: block outbound). Use this if you think something is stealing data right now. Press "Restore internet" to undo.', 'Cut off'))) return;
-  if (await act('set_cutoff', { on }, e.currentTarget)) loadRules();
+  if (isCut()) return restoreInternet(e.currentTarget);
+  if (!(await ask('Cut off the internet?', 'Every program is cut off from the network and its open connections are closed. Use this if you think something is stealing data right now. It lasts until you press Restore, quit Kestryl or restart the PC.', 'Cut off'))) return;
+  if (await act('set_cutoff', { on: true }, e.currentTarget)) { tick(); loadRules(); }
 };
 
 // ---------------------------------------------------------------- activity
@@ -2107,7 +2121,8 @@ function statusChecks(s) {
         ? `Windows Firewall is OFF for ${off.map(p => esc(p.name)).join(', ')} networks: blocks don't apply there and other devices can reach every program that listens. Turn it on: Windows Security → Firewall &amp; network protection.`
         : `Windows Firewall is on for ${fw.map(p => esc(p.name)).join(', ')} networks.`;
       text += ` Kestryl blocks in place: ${(a.fwRules || []).length}.`;
-      if (state.rules && state.rules.cut_off) text += ' The internet is cut off by Kestryl.';
+      if (state.snap && state.snap.cut) text += ' The internet is cut off by Kestryl.';
+      else if (state.rules && state.rules.cut_off) text += ' Outgoing connections are blocked by default, so most programs cannot go online.';
       add('fw', off.length ? 'bad' : 'ok', 'Firewall', off.length ? 'Off' : 'On', text, { acts: '<button class="btn sm" data-sa="tab" data-v="blocked">Blocking</button>' });
     }
     // Startup programs

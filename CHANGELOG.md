@@ -2,6 +2,16 @@
 
 All notable changes to Kestryl are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.2] - 2026-11-30
+
+Bug fixes for smooth performance.
+
+### Fixed
+- **Cut off no longer outlives Kestryl or a restart.** It used to set Windows Firewall's default for outgoing connections to Block, which stayed on when Kestryl closed and through every restart, so a PC could come up with no internet and nothing on screen saying why. Cut off now uses a temporary Windows Filtering Platform session, like *Only one program online*: it ends with **Restore**, when Kestryl quits or crashes, or when the PC restarts, and it also closes open connections. If Kestryl finds Windows Firewall still set to block everything outgoing (left over from 1.9.1 or earlier), it says so at start and **Restore** sets it back.
+- **Ask before connecting no longer holds back apps after they update.** Store apps, Claude, VS Code, Edge WebView and many more keep each version in its own folder, so every update looked like a new program and lost the internet until someone answered its pop-up (after a restart that installed updates, many at once). A new version of a program already allowed is let through from its next try.
+- **Website blocks no longer take other sites down.** A blocked site's addresses are learned from DNS, and big services share addresses (content delivery networks, cloud front doors): a block of one Microsoft telemetry name grew to 164 addresses, some of them serving Windows Search, the Store and sign-in. An address Kestryl sees serving a site that is not blocked now leaves the block (with a note) and is never added again. The last address of a block always stays.
+- **An ended "Only one program online" can no longer come back.** Filter changes are applied on their own threads; a slower, older one could put its plan back after a newer one, cutting the PC off again while Kestryl showed it as ended. Every change is numbered now, and an older one is dropped.
+
 ## [1.9.1] - 2026-11-30
 
 ### New
@@ -137,6 +147,7 @@ The first public release.
 - Setup installs per machine into Program Files.
 - Releases are built by GitHub Actions with SHA-256 checksums and build provenance attestations.
 
+[1.9.2]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.2
 [1.9.1]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.1
 [1.8.6]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.6
 [1.8.5]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.5

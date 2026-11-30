@@ -7,6 +7,9 @@
 //!   permit filters of a higher weight in Kestryl's own sublayer.
 //! - **Ask before connecting** (Settings): programs Kestryl has not seen online before are
 //!   held back until you allow them.
+//! - **Cut off** (top bar): every program is cut off until you restore it. Earlier versions
+//!   set Windows Firewall's default outbound action to Block instead, which outlived Kestryl
+//!   and every restart, leaving PCs offline with nothing on screen saying why.
 //!
 //! Kestryl opens a *dynamic* WFP session: Windows deletes every filter of it the moment
 //! Kestryl exits or crashes, so the PC can never be left offline by Kestryl. A block in any
@@ -32,6 +35,10 @@ pub enum Plan {
     /// Programs in `apps`, everything in the Windows folder and Windows itself may connect;
     /// any other program is held back (and reported, so Kestryl can ask).
     Allow { apps: Vec<String> },
+    /// "Cut off": no program may use the network (Kestryl itself, name lookups, DHCP, the
+    /// PC talking to itself and Windows' internet check aside). Like every plan it ends when
+    /// Kestryl exits, crashes or the PC restarts, so it can never leave the PC offline.
+    Cut,
 }
 
 /// A connection attempt one of Kestryl's block filters stopped.
@@ -297,6 +304,7 @@ mod imp {
             }
             let (apps, dirs, windows): (&[String], &[String], bool) = match plan {
                 Plan::Off => return Ok(Vec::new()),
+                Plan::Cut => (&[], &[], false),
                 Plan::Only { apps, dirs } => (apps, dirs, false),
                 Plan::Allow { apps } => (apps, &[], true),
             };
@@ -455,10 +463,36 @@ pub use imp::Wfp;
 #[cfg(windows)]
 pub static GUARD: Mutex<Option<Wfp>> = Mutex::new(None);
 
+/// The newest request (`Engine::wfp_request`) whose plan is in force. Requests are applied
+/// on their own threads; one that was overtaken by a newer one must not put its older plan
+/// back (an ended "only one program online" coming back, say).
+static APPLIED_SEQ: Mutex<u64> = Mutex::new(0);
+
 /// Applies `plan`, opening the session if needed. `Plan::Off` closes it (all filters gone).
-#[cfg(windows)]
+/// Tests only: the app goes through `set_seq`.
+#[cfg(all(windows, test))]
 pub fn set(plan: &Plan, drops: Option<Sender<Blocked>>) -> Result<(), String> {
+    set_seq(0, plan, drops)
+}
+
+/// `set` for request `seq` (from `Engine::wfp_request`): skipped when a newer request was
+/// applied already. 0 always applies (tests).
+#[cfg(windows)]
+pub fn set_seq(seq: u64, plan: &Plan, drops: Option<Sender<Blocked>>) -> Result<(), String> {
     let mut g = GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    let mut last = APPLIED_SEQ.lock().unwrap_or_else(|p| p.into_inner());
+    if seq != 0 && seq < *last {
+        return Ok(());
+    }
+    let r = apply_locked(&mut g, plan, drops);
+    if r.is_ok() && seq > *last {
+        *last = seq;
+    }
+    r
+}
+
+#[cfg(windows)]
+fn apply_locked(g: &mut Option<Wfp>, plan: &Plan, drops: Option<Sender<Blocked>>) -> Result<(), String> {
     if *plan == Plan::Off {
         *g = None;
         BLOCK_IDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -485,6 +519,11 @@ pub fn set(plan: &Plan, drops: Option<Sender<Blocked>>) -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn set(_plan: &Plan, _drops: Option<Sender<Blocked>>) -> Result<(), String> {
+    Err("Needs Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn set_seq(_seq: u64, _plan: &Plan, _drops: Option<Sender<Blocked>>) -> Result<(), String> {
     Err("Needs Windows".into())
 }
 
@@ -518,6 +557,9 @@ mod tests {
         let only = Plan::Only { apps: vec![system_exe("notepad.exe").display().to_string()], dirs: vec![program_files().join("Windows Defender").display().to_string()] };
         let n = imp::Wfp::specs(&only).unwrap().len();
         assert!(n > 40 && n < 2000, "{n}");
+        // Cut off: the always-allowed basics and one block per layer, no program.
+        let cut = imp::Wfp::specs(&Plan::Cut).unwrap().len();
+        assert!(cut > 20 && cut < 60, "{cut}");
         // The internet-check condition: a self-relative descriptor (revision 1).
         let sd = imp::sids_sd(&["S-1-5-80-3635958274-2059881490-2225992882-984577281-633327304"]).unwrap();
         assert!(sd.len() > 40 && sd[0] == 1, "{sd:?}");
@@ -548,6 +590,11 @@ mod tests {
         let ask = curl();
         println!("curl in ask mode: {ask:?}");
         assert!(!ask.is_empty() && ask != "000", "Windows' own curl.exe was held back");
+        // Cut off: nothing but Kestryl (the test program here) gets through, curl.exe neither.
+        set(&Plan::Cut, None).unwrap();
+        let cut = curl();
+        println!("curl while cut off: {cut:?}");
+        assert!(cut.is_empty() || cut == "000", "curl got through a cut off: {cut}");
         set(&Plan::Off, None).unwrap();
         let after = curl();
         println!("curl after: {after:?}");

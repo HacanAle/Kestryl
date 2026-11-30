@@ -1053,10 +1053,13 @@ async fn block_ip(st: State<'_, AppState>, ip: String, minutes: Option<u64>, pro
 async fn block_domain(st: State<'_, AppState>, domain: String, minutes: Option<u64>, profile: Option<String>) -> Res<String> {
     let domain = firewall::clean_domain(&domain).ok_or_else(|| format!("\"{domain}\" is not a domain name."))?;
     need_admin(&st.eng)?;
-    let known: Vec<String> =
-        lock(&st.eng).dns.iter().filter(|(_, n)| domain_is(n, &domain)).map(|(ip, _)| ip.to_string()).collect();
+    let (known, shared) = {
+        let e = lock(&st.eng);
+        let known: Vec<String> = e.dns.iter().filter(|(_, n)| domain_is(n, &domain)).map(|(ip, _)| ip.to_string()).collect();
+        (known, e.shared_with_others(&domain))
+    };
     let d2 = domain.clone();
-    let (id, ips) = bg(move || firewall::block_domain(&d2, known)).await?;
+    let (id, ips) = bg(move || firewall::block_domain(&d2, known, &shared)).await?;
     {
         let mut e = lock(&st.eng);
         e.cfg.domain_blocks.retain(|b| b.domain != domain);
@@ -1105,10 +1108,48 @@ async fn set_lockdown(st: State<'_, AppState>, on: bool) -> Res<String> {
     Ok(msg)
 }
 
+/// Cut off: WFP filters of Kestryl's own session, so it ends when Kestryl quits or crashes
+/// and with every restart (1.9.1 and earlier switched Windows Firewall to "block outgoing",
+/// which stayed on for days and through restarts). Restore also undoes that older one.
 #[tauri::command]
 async fn set_cutoff(st: State<'_, AppState>, on: bool) -> Res<String> {
     need_admin(&st.eng)?;
-    bg(move || firewall::set_cutoff(on)).await
+    if on {
+        let (seq, plan) = {
+            let mut e = lock(&st.eng);
+            e.cut = true;
+            e.wfp_request()
+        };
+        if let Err(err) = bg(move || wfp::set_seq(seq, &plan, held_tx())).await {
+            let mut e = lock(&st.eng);
+            e.cut = false;
+            e.wfp_dirty = true;
+            return Err(err);
+        }
+        // Filters only stop new connections: close the open ones as well.
+        let n = bg(|| Ok(firewall::drop_tcp_except(&HashSet::new()))).await?;
+        log("cut off: on");
+        return Ok(format!(
+            "Internet cut off: no program can go online{}. Press Restore to undo. Quitting Kestryl or restarting the PC undoes it too.",
+            if n > 0 { format!(" ({n} open connection(s) closed)") } else { String::new() }
+        ));
+    }
+    let (seq, plan, legacy) = {
+        let mut e = lock(&st.eng);
+        e.cut = false;
+        let (seq, plan) = e.wfp_request();
+        (seq, plan, e.cut_off)
+    };
+    bg(move || wfp::set_seq(seq, &plan, held_tx())).await?;
+    if legacy {
+        bg(firewall::restore_outbound).await?;
+        log("cut off: Windows Firewall's default for outgoing connections set back to allow");
+        if let Ok(v) = bg(firewall::list).await {
+            lock(&st.eng).set_blocks(&v);
+        }
+    }
+    log("cut off: off");
+    Ok("Internet restored. Apps whose connections were cut retry on their own; reload a web page to reconnect it right away.".into())
 }
 
 #[tauri::command]
@@ -1425,12 +1466,22 @@ async fn only_start(st: State<'_, AppState>, exe: String, minutes: u64, folder: 
     }
     let now = now_ms();
     let o = engine::OnlyApp { name: name.clone(), apps: vec![exe.clone()], dirs: if folder { vec![dir] } else { vec![] }, start: now, until: if minutes == 0 { 0 } else { now + minutes.min(24 * 60) * 60_000 } };
-    let plan = wfp::Plan::Only { apps: o.apps.clone(), dirs: o.dirs.clone() };
-    bg(move || wfp::set(&plan, held_tx())).await?;
+    let (seq, plan, before) = {
+        let mut e = lock(&st.eng);
+        let before = e.only.replace(o);
+        let (seq, plan) = e.wfp_request();
+        (seq, plan, before)
+    };
+    if let Err(err) = bg(move || wfp::set_seq(seq, &plan, held_tx())).await {
+        // The filters are as they were (all or nothing): so is the engine.
+        let mut e = lock(&st.eng);
+        e.only = before;
+        e.wfp_dirty = true;
+        return Err(err);
+    }
     // Filters only stop new connections: close the others' open ones.
     let keep: HashSet<u32> = {
-        let mut e = lock(&st.eng);
-        e.only = Some(o);
+        let e = lock(&st.eng);
         let k = exe.to_lowercase();
         let d = if folder { p.parent().map(|d| d.display().to_string().to_lowercase() + "\\") } else { None };
         e.procs.values().filter(|x| !x.exited && (x.exe_key() == k || d.as_ref().is_some_and(|d| x.exe_key().starts_with(d.as_str())))).map(|x| x.pid).collect()
@@ -1441,12 +1492,12 @@ async fn only_start(st: State<'_, AppState>, exe: String, minutes: u64, folder: 
 
 #[tauri::command]
 async fn only_stop(st: State<'_, AppState>) -> Res<String> {
-    let plan = {
+    let (seq, plan) = {
         let mut e = lock(&st.eng);
         e.only = None;
-        e.wfp_plan()
+        e.wfp_request()
     };
-    bg(move || wfp::set(&plan, held_tx())).await?;
+    bg(move || wfp::set_seq(seq, &plan, held_tx())).await?;
     Ok("Every program can go online again. Apps whose connections were cut retry on their own and may need a moment; reload a web page to reconnect it right away.".into())
 }
 
@@ -2037,6 +2088,26 @@ fn firewall_start(eng: &Shared) {
         Ok(v) => lock(eng).set_blocks(&v),
         Err(err) => log(&format!("reading firewall rules failed: {err}")),
     }
+    // Windows Firewall blocking every outgoing connection by default: most often the Cut off
+    // of Kestryl 1.9.1 or earlier, still on after a restart. Kestryl does not change it by
+    // itself (some people set it on purpose), but says so at once, with the way back.
+    {
+        let mut e = lock(eng);
+        if e.cut_off {
+            log("Windows Firewall blocks outgoing connections by default (cut off)");
+            e.raise_sys(
+                now_ms(),
+                detect::Finding {
+                    rule: "fw_cut_off",
+                    sev: 3,
+                    title: "Windows Firewall is blocking programs from going online".into(),
+                    why: "Windows Firewall's default for outgoing connections is set to Block, so only programs with their own allow rule can connect: most apps, the Microsoft Store and Windows Search have no internet. Kestryl's Cut off button did this up to version 1.9.1, and it stayed on after Kestryl closed and after restarts. If you did not set it on purpose, press Restore in Kestryl's top bar (needs administrator).".into(),
+                    group: "fw_cut_off".into(),
+                },
+                "Windows Firewall",
+            );
+        }
+    }
     if is_elevated() {
         // Block profiles: rules of profiles that are off stay off (and the others on).
         let (on, off) = lock(eng).profile_rules();
@@ -2257,9 +2328,9 @@ fn tick_loop(app: AppHandle, eng: Shared) {
                 .collect();
             // Only one program online / ask before connecting: filters set outside the lock.
             if std::mem::take(&mut e.wfp_dirty) && e.elevated && !e.sim {
-                let plan = e.wfp_plan();
+                let (seq, plan) = e.wfp_request();
                 std::thread::spawn(move || {
-                    if let Err(err) = wfp::set(&plan, held_tx()) {
+                    if let Err(err) = wfp::set_seq(seq, &plan, held_tx()) {
                         log(&format!("filters: {err}"));
                     }
                 });

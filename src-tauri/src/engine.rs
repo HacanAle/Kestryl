@@ -495,14 +495,22 @@ pub struct Engine {
     pub usage: crate::usage::Usage,
     pub usage_dirty: bool,
     usage_pend: HashMap<u32, (u64, u64, u8)>,
-    /// Windows Firewall blocks new outgoing connections by default ("Cut off").
+    /// Windows Firewall blocks new outgoing connections by default: the "Cut off" of
+    /// Kestryl 1.9.1 and earlier (which survived restarts), or someone's own setting.
     pub cut_off: bool,
+    /// Kestryl's "Cut off" in force (WFP filters: ends with Kestryl or a restart).
+    pub cut: bool,
     /// "Only one program online" in force.
     pub only: Option<OnlyApp>,
     /// Programs "Ask before connecting" held back.
     pub ask_pending: Vec<AskReq>,
     /// The WFP filters need to be set again (only-one-program or ask mode changed).
     pub wfp_dirty: bool,
+    /// Number of the last filter request (`wfp_request`), so an older one never wins.
+    wfp_seq: u64,
+    /// Addresses DNS gave for a name no website block covers: ip -> that name. A blocked
+    /// site sharing one (a CDN or cloud front door) must not take that name down with it.
+    shared_ips: HashMap<IpAddr, String>,
     /// Names in Kestryl's hosts-file section, and how often programs asked for them today.
     pub adblock: Arc<HashSet<String>>,
     pub adblock_names: usize,
@@ -610,9 +618,12 @@ impl Engine {
             usage_dirty: false,
             usage_pend: HashMap::new(),
             cut_off: false,
+            cut: false,
             only: None,
             ask_pending: Vec::new(),
             wfp_dirty: false,
+            wfp_seq: 0,
+            shared_ips: HashMap::new(),
             adblock: Arc::new(HashSet::new()),
             adblock_names: 0,
             adblock_applied: crate::adblock::Applied::default(),
@@ -987,11 +998,55 @@ impl Engine {
                 flag = "many subdomains".into();
             }
         }
+        // An address DNS also gives for a name no website block covers is shared: a CDN or a
+        // cloud front door serving many sites. Blocking it takes those sites down with the
+        // blocked one (a block of a Microsoft telemetry name grew to 164 addresses and took
+        // Windows Search and the Store with it), so it leaves the block, and is never added.
+        let covered = self.cfg.domain_blocks.iter().any(|b| domain_is(&name, &b.domain));
+        if !covered && !local && !answers.is_empty() {
+            let mut freed: Vec<(String, String)> = Vec::new();
+            for a in &answers {
+                let Ok(ip) = a.parse::<IpAddr>() else { continue };
+                if scope(&ip) != Scope::Internet {
+                    continue;
+                }
+                if self.shared_ips.len() > 50_000 {
+                    self.shared_ips.clear();
+                }
+                self.shared_ips.insert(ip, name.clone());
+                for b in self.cfg.domain_blocks.iter_mut() {
+                    // The last address stays: the block was asked for, and the rule needs one.
+                    if b.ips.len() > 1 && b.ips.iter().any(|i| i == a) {
+                        b.ips.retain(|i| i != a);
+                        freed.push((b.domain.clone(), a.clone()));
+                        if !self.fw_updates.contains(&b.domain) {
+                            self.fw_updates.push(b.domain.clone());
+                        }
+                        self.dirty_cfg = true;
+                    }
+                }
+            }
+            for (d, ip) in freed {
+                log(&format!("block of {d}: {ip} is shared with {name}, no longer blocked"));
+                self.raise_sys(
+                    now,
+                    Finding {
+                        rule: "block_shared",
+                        sev: 1,
+                        title: format!("Kestryl stopped blocking an address that {d} shares with other sites"),
+                        why: format!("{ip} serves {d} and also {name}, so blocking it would block {name} too. Kestryl blocks websites by address, and big services share addresses (content delivery networks, cloud front doors). {d} stays blocked on the addresses only it uses. To block it by name instead, add it under Ad blocking → Always block."),
+                        group: d.clone(),
+                    },
+                    "Kestryl",
+                );
+            }
+        }
         for b in self.cfg.domain_blocks.iter_mut() {
             if domain_is(&name, &b.domain) {
                 let mut changed = false;
                 for a in &answers {
-                    if !b.ips.contains(a) {
+                    let shared = a.parse::<IpAddr>().is_ok_and(|ip| self.shared_ips.contains_key(&norm_ip(ip)));
+                    if !shared && !b.ips.contains(a) {
                         b.ips.push(a.clone());
                         changed = true;
                     }
@@ -2536,6 +2591,9 @@ impl Engine {
     /// What the WFP filters should do now.
     pub fn wfp_plan(&self) -> crate::wfp::Plan {
         use crate::wfp::Plan;
+        if self.cut {
+            return Plan::Cut;
+        }
         if let Some(o) = &self.only {
             return Plan::Only { apps: o.apps.clone(), dirs: o.dirs.clone() };
         }
@@ -2549,11 +2607,23 @@ impl Engine {
         Plan::Off
     }
 
+    /// Addresses DNS gave for names outside `domain` (left out of a new block of it).
+    pub fn shared_with_others(&self, domain: &str) -> HashSet<String> {
+        self.shared_ips.iter().filter(|(_, n)| !domain_is(n, domain)).map(|(ip, _)| ip.to_string()).collect()
+    }
+
+    /// The plan to apply now, numbered: pass both to `wfp::set_seq`, which drops a request
+    /// that a newer one overtook (they are applied on their own threads).
+    pub fn wfp_request(&mut self) -> (u64, crate::wfp::Plan) {
+        self.wfp_seq += 1;
+        (self.wfp_seq, self.wfp_plan())
+    }
+
     /// A connection one of Kestryl's WFP filters held back (`app` is WFP's device path).
     pub fn on_held(&mut self, now: u64, app: &str, remote: &str, port: u16) {
         let exe = crate::collect::display_path(app);
         let key = exe.to_lowercase();
-        if key.is_empty() {
+        if key.is_empty() || self.cut {
             return;
         }
         // Only one program "and its folder": the filters list the folder's programs one by one;
@@ -2572,6 +2642,18 @@ impl Engine {
         // Windows' own programs are never asked about. The filters list the common ones; any
         // other one is allowed from its next try (not one in a folder anyone can write to).
         if windows_owned(&key) && std::path::Path::new(&exe).is_file() {
+            self.cfg.ask.allowed.push(key);
+            self.dirty_cfg = true;
+            self.wfp_dirty = true;
+            return;
+        }
+        // A new version of a program already allowed: Store apps, VS Code, Claude and many
+        // more keep each version in its own folder (...\Claude_6.28899.6.0_x64__...\), so every
+        // update would look like a new program, held back until answered. After a restart
+        // that installed updates, many apps were offline at once. Same program: allowed.
+        let vk = version_free(&key);
+        if vk != key && std::path::Path::new(&exe).is_file() && self.cfg.ask.allowed.iter().any(|a| version_free(a) == vk) {
+            log(&format!("ask: allowed {exe}, an update of a program already allowed"));
             self.cfg.ask.allowed.push(key);
             self.dirty_cfg = true;
             self.wfp_dirty = true;
@@ -2834,6 +2916,7 @@ impl Engine {
             "hidden_flows": hidden_flows,
             "decrypt": crate::decrypt::current(),
             "only": self.only,
+            "cut": self.cut,
             "ask": self.cfg.ask.on,
             "ask_pending": self.ask_pending.len(),
             "adblock": { "on": self.cfg.adblock.on, "paused_until": self.cfg.adblock.paused_until, "names": self.adblock_names, "blocked_today": self.ab_total },
@@ -3441,6 +3524,75 @@ mod tests {
         }
         assert!(!e.is_trusted(&key));
         assert!(e.alerts.iter().any(|a| a.rule == "trust_broken" && a.sev == 3));
+    }
+
+    #[test]
+    fn ask_mode_lets_an_update_of_an_allowed_program_through() {
+        let root = std::env::temp_dir().join(format!("kestryl-ver-{}", std::process::id()));
+        let old = root.join("app-1.2.3").join("app.exe");
+        let new = root.join("app-1.2.4").join("app.exe");
+        let other = root.join("app-1.2.4").join("other.exe");
+        for f in [&old, &new, &other] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mut e = eng();
+        e.known.insert(old.display().to_string().to_lowercase());
+        e.ask_start();
+        e.wfp_dirty = false;
+        // The new version: allowed from its next try, no question.
+        e.on_held(1000, &new.display().to_string(), "203.0.113.5", 443);
+        assert!(e.ask_pending.is_empty() && e.wfp_dirty);
+        assert!(e.cfg.ask.allowed.contains(&new.display().to_string().to_lowercase()));
+        // Another program in the new folder is still asked about.
+        e.on_held(2000, &other.display().to_string(), "203.0.113.5", 443);
+        assert_eq!(e.ask_pending.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cut_off_wins_over_every_plan_and_asks_nothing() {
+        let mut e = eng();
+        e.ask_start();
+        e.only = Some(OnlyApp { name: "x.exe".into(), apps: vec![r"C:\x.exe".into()], dirs: vec![], start: 0, until: 0 });
+        e.cut = true;
+        let (a, plan) = e.wfp_request();
+        assert_eq!(plan, crate::wfp::Plan::Cut);
+        e.on_held(1000, r"C:\Users\a\Downloads\new.exe", "203.0.113.5", 443);
+        assert!(e.ask_pending.is_empty(), "cut off: held attempts are expected");
+        e.cut = false;
+        let (b, plan) = e.wfp_request();
+        assert!(b > a, "requests are numbered, so an older one never wins");
+        assert!(matches!(plan, crate::wfp::Plan::Only { .. }), "back to what was on before");
+    }
+
+    #[test]
+    fn a_website_block_leaves_shared_addresses_alone() {
+        let mut e = eng();
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        e.cfg.domain_blocks.push(crate::config::DomainBlock {
+            domain: "tracker.example".into(),
+            id: "Kestryl-domain-1".into(),
+            ips: vec!["203.0.113.1".into(), "203.0.113.2".into()],
+            tracker: false,
+        });
+        // A name no block covers gets 203.0.113.2 too: it is shared, so it leaves the block.
+        e.on_dns(1000, 7, "search.example.org", vec![ip("203.0.113.2"), ip("198.51.100.9")], 0);
+        assert_eq!(e.cfg.domain_blocks[0].ips, vec!["203.0.113.1".to_string()]);
+        assert_eq!(e.fw_updates, vec!["tracker.example".to_string()]);
+        assert!(e.alerts.iter().any(|a| a.rule == "block_shared"));
+        // ...and is never added back; an address only the blocked site uses still is.
+        e.on_dns(2000, 7, "cdn.tracker.example", vec![ip("203.0.113.2"), ip("203.0.113.3")], 0);
+        assert_eq!(e.cfg.domain_blocks[0].ips, vec!["203.0.113.1".to_string(), "203.0.113.3".to_string()]);
+        // The last address stays (the rule needs one, and the block was asked for).
+        e.on_dns(3000, 7, "other.example.net", vec![ip("203.0.113.1"), ip("203.0.113.3")], 0);
+        assert_eq!(e.cfg.domain_blocks[0].ips.len(), 1);
+        // A new block of another site leaves out what others use.
+        assert!(e.shared_with_others("tracker.example").contains("198.51.100.9"));
+        assert!(!e.shared_with_others("example.org").contains("203.0.113.2"), "search.example.org is under example.org");
+        // Private and hosts-file answers are never "shared".
+        e.on_dns(4000, 7, "printer.example.net", vec![ip("192.168.1.20")], 0);
+        assert!(!e.shared_with_others("x.example").contains("192.168.1.20"));
     }
 
     #[test]

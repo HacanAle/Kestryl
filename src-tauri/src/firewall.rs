@@ -102,8 +102,9 @@ pub fn clean_domain(d: &str) -> Option<String> {
     ok.then(|| d.to_string())
 }
 
-/// Resolves the domain now, merges IPs already seen in DNS answers, blocks them all.
-pub fn block_domain(domain: &str, mut known: Vec<String>) -> Result<(String, Vec<String>), String> {
+/// Resolves the domain now, merges IPs already seen in DNS answers, blocks them all but the
+/// ones `shared` with sites that are not blocked (unless that would leave none).
+pub fn block_domain(domain: &str, mut known: Vec<String>, shared: &std::collections::HashSet<String>) -> Result<(String, Vec<String>), String> {
     use std::net::ToSocketAddrs;
     for host in [domain.to_string(), format!("www.{domain}")] {
         if let Ok(addrs) = (host.as_str(), 443).to_socket_addrs() {
@@ -117,6 +118,9 @@ pub fn block_domain(domain: &str, mut known: Vec<String>) -> Result<(String, Vec
     }
     known.sort();
     known.dedup();
+    if known.iter().any(|i| !shared.contains(i)) {
+        known.retain(|i| !shared.contains(i));
+    }
     if known.is_empty() {
         return Err(format!("{domain} did not resolve to any address, so there is nothing to block yet."));
     }
@@ -260,14 +264,11 @@ pub fn set_lockdown(on: bool) -> Result<String, String> {
     Ok(format!("Script lockdown is on: {} script engines and Windows tools can no longer reach the network.", hosts.len()))
 }
 
-pub fn set_cutoff(on: bool) -> Result<String, String> {
-    if on {
-        run_ps("Set-NetFirewallProfile -All -DefaultOutboundAction Block")?;
-        Ok("Internet cut off. Only parts of Windows with their own allow rules can still connect.".into())
-    } else {
-        run_ps("Set-NetFirewallProfile -All -DefaultOutboundAction NotConfigured")?;
-        Ok("Internet restored.".into())
-    }
+/// Sets Windows Firewall's default for outgoing connections back to Windows' own (allow).
+/// Kestryl's Cut off is a WFP filter now (`wfp::Plan::Cut`); up to 1.9.1 it set this default
+/// to Block, which outlived Kestryl and every restart. Restore undoes that one too.
+pub fn restore_outbound() -> Result<(), String> {
+    run_ps("Set-NetFirewallProfile -All -DefaultOutboundAction NotConfigured").map(|_| ())
 }
 
 pub fn autostart_on() -> bool {

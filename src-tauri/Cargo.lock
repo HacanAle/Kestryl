@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "kestryl"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "argon2",
  "ferrisetw",

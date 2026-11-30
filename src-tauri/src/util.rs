@@ -368,6 +368,66 @@ pub fn in_protected_dir(path: &str) -> bool {
     })
 }
 
+/// A program path with the version numbers and build hashes in its folder names replaced by
+/// `*`, so two versions of one program compare equal (lower case in, lower case out):
+/// `...\windowsapps\claude_6.28899.6.0_x64__pzs8sxrjxfjjc\app\claude.exe` becomes
+/// `...\windowsapps\claude_*_x64__pzs8sxrjxfjjc\app\claude.exe`. The file name is kept.
+pub fn version_free(path: &str) -> String {
+    let parts: Vec<&str> = path.split('\\').collect();
+    let last = parts.len().saturating_sub(1);
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| if i == last { c.to_string() } else { version_free_dir(c) })
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+fn version_free_dir(c: &str) -> String {
+    let all_digits = c.len() >= 2 && c.bytes().all(|b| b.is_ascii_digit());
+    // A build hash: "661626d0e7" (VS Code), "9424831ad51c" (Claude Code).
+    let hash = c.len() >= 7
+        && c.bytes().all(|b| b.is_ascii_hexdigit())
+        && c.bytes().any(|b| b.is_ascii_digit())
+        && c.bytes().any(|b| b.is_ascii_alphabetic());
+    if all_digits || hash {
+        return "*".into();
+    }
+    // Dotted versions anywhere in the name: "app-1.0.9186", "msteams_26288.2004.5269.3420_x64".
+    // Splits only at ASCII bytes (always char boundaries), so other text is copied as is.
+    let b = c.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            let s = i;
+            while i < b.len() && !b[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push_str(&c[s..i]);
+            continue;
+        }
+        let start = i;
+        let mut dots = 0;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        while i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+            dots += 1;
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if dots > 0 {
+            out.push('*');
+        } else {
+            out.push_str(&c[start..i]);
+        }
+    }
+    out
+}
+
 /// true for a program of Windows itself: in the Windows folder, but not in one of the few
 /// folders there that ordinary programs can write to (Temp, Tasks, the print spooler's ...),
 /// where malware likes to hide.
@@ -587,6 +647,36 @@ pub fn log(msg: &str) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn versions_of_one_program_compare_equal() {
+        use super::version_free;
+        let same = |a: &str, b: &str| assert_eq!(version_free(a), version_free(b), "{a} / {b}");
+        same(
+            r"c:\program files\windowsapps\claude_6.28899.6.0_x64__pzs8sxrjxfjjc\app\claude.exe",
+            r"c:\program files\windowsapps\claude_6.30001.2.0_x64__pzs8sxrjxfjjc\app\claude.exe",
+        );
+        same(
+            r"c:\users\u\appdata\local\programs\microsoft vs code\661626d0e7\resources\app\copilot-runtime.exe",
+            r"c:\users\u\appdata\local\programs\microsoft vs code\0f2bc8a1e3\resources\app\copilot-runtime.exe",
+        );
+        same(
+            r"c:\users\u\appdata\local\claude-data\claude_pzs8sxrjxfjjc\claude-code\2.1.330\9424831ad51c\claude.exe",
+            r"c:\users\u\appdata\local\claude-data\claude_pzs8sxrjxfjjc\claude-code\2.1.341\77ab01c9d2e4\claude.exe",
+        );
+        same(r"c:\users\u\.vscode\extensions\anthropic.claude-code-2.1.326-win32-x64\bin\claude.exe", r"c:\users\u\.vscode\extensions\anthropic.claude-code-2.1.327-win32-x64\bin\claude.exe");
+        same(r"c:\program files (x86)\microsoft\edgewebview\application\157.0.4341.42\msedgewebview2.exe", r"c:\program files (x86)\microsoft\edgewebview\application\158.0.1.3\msedgewebview2.exe");
+        same(r"c:\program files (x86)\common files\adobe\arm\execute\23250\x.exe", r"c:\program files (x86)\common files\adobe\arm\execute\24001\x.exe");
+        // Different programs, other publishers, other file names: never equal.
+        let differ = |a: &str, b: &str| assert_ne!(version_free(a), version_free(b), "{a} / {b}");
+        differ(r"c:\program files\windowsapps\claude_6.1.0.0_x64__pzs8sxrjxfjjc\app\claude.exe", r"c:\program files\windowsapps\claude_6.1.0.0_x64__evil00000000\app\claude.exe");
+        differ(r"c:\apps\tool-1.2\a.exe", r"c:\apps\tool-1.2\b.exe");
+        differ(r"c:\apps\tool-1.2\a.exe", r"c:\apps\other-1.2\a.exe");
+        // Folder names without versions, and non-ASCII ones, stay as they are.
+        assert_eq!(version_free(r"c:\program files\powershell\7\pwsh.exe"), r"c:\program files\powershell\7\pwsh.exe");
+        assert_eq!(version_free(r"c:\ユーザー\アプリ2.0\x.exe"), r"c:\ユーザー\アプリ*\x.exe");
+        assert_eq!(version_free(r"c:\tools\deadbeef\x.exe"), r"c:\tools\deadbeef\x.exe");
+    }
 
     #[test]
     #[cfg(windows)]

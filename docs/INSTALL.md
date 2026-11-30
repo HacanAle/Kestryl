@@ -126,7 +126,7 @@ Uninstalling removes the program, but deliberately not what you set up in Window
 1. **In Kestryl first:**
    - Settings → **Start with Windows → Turn off**.
    - Blocking → turn off every **analytics** switch you turned on. This puts back the exact previous Windows settings, which Kestryl recorded before changing anything.
-   - Blocking → remove the blocks you no longer want; turn off **Script lockdown** and **Cut off internet** if they are on.
+   - Blocking → remove the blocks you no longer want; turn off **Script lockdown** if it is on.
 2. **Uninstall:** *Settings → Apps → Installed apps → Kestryl → Uninstall*.
 3. **Optional leftovers**, in PowerShell **as administrator**:
 
@@ -137,7 +137,7 @@ Uninstalling removes the program, but deliberately not what you set up in Window
    # All of Kestryl's firewall rules (blocks, script lockdown, analytics servers)
    Get-NetFirewallRule -Group 'Kestryl' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 
-   # Only if "Cut off internet" was still on
+   # Only if "Cut off internet" of Kestryl 1.9.1 or earlier was still on
    Set-NetFirewallProfile -All -DefaultOutboundAction NotConfigured
 
    # Only if Kestryl was closed by force during an HTTPS decryption session and never started again
