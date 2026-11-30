@@ -10,11 +10,15 @@ Kestryl answers one question: *is this PC in safe hands?* This guide walks throu
 - [Connections](#connections)
 - [Alerts](#alerts)
 - [History](#history)
+- [Data use](#data-use)
+- [Devices](#devices)
 - [DNS lookups](#dns-lookups)
 - [Network](#network)
 - [Peek](#peek)
 - [IP info](#ip-info)
 - [Blocking](#blocking)
+- [Ad and tracker blocking](#ad-and-tracker-blocking)
+- [Ask before connecting](#ask-before-connecting)
 - [Analytics and telemetry](#analytics-and-telemetry)
 - [HTTPS decryption](#https-decryption)
 - [Trusting programs and destinations](#trusting-programs-and-destinations)
@@ -79,7 +83,7 @@ Every program using the network, live.
 
 - **The graph** shows upload (above the line) and download (below) per program for the last two minutes, one colour per busy program, with the newest alert marked.
 - **Right now**: programs online, open connections, incoming connections, Kestryl's firewall rules.
-- **The table**: upload and download speed, totals, number of destinations, publisher (Authenticode signature) and risk tags such as *opened passwords*, *remote control*, *N incoming*, *changed since trusted* and *look-alike name*. `svchost.exe` rows name the Windows services inside. **Internet only** hides local-network-only programs.
+- **The table**: upload and download speed, totals, number of destinations, publisher (Authenticode signature) and risk tags such as *opened passwords*, *remote control*, *N incoming*, *changed since trusted* and *look-alike name*. `svchost.exe` rows name the Windows services inside. **Internet / Local network / Everything** picks which programs are listed: those that used the internet, those that talked to devices on your local network (printer, NAS, phone, router), or all of them.
 
 **Click a program** to open its details:
 
@@ -122,6 +126,28 @@ One entry per day for 30 days, saved every minute so it survives restarts. Hourl
 
 ![History](screenshots/history-kestryl.png)
 
+## Data use
+
+Internet data per program, per month or per billing period of your data plan (Settings on the page: **Period starts on** day 1–28). Every byte to and from the internet counts, also to trusted destinations whose traffic is hidden elsewhere; traffic inside your own network does not. The last 13 periods are kept in `usage.json`. A period that started before Kestryl 1.9.1 was installed is filled in from the daily history.
+
+**Limits**: one per program (**Limit…** on its row) and one for all programs together. At 80 % you get a note, at 100 % an alert. A program limit can also **block** the program when it is reached: a Windows Firewall rule that ends by itself when the next period starts (remove it earlier on the Blocking tab, or raise the limit). The all-programs limit only warns.
+
+## Devices
+
+Every device on the same Wi-Fi or cable network as this PC. **Scan now** asks every address of the network for its hardware address (devices must answer that, even when they ignore ping), then listens for what devices announce about themselves:
+
+| Source | What it gives |
+|---|---|
+| Reverse DNS | The name your router handed out (`Android_U5RLQNOO`, `DESKTOP-2LN2G0V`) |
+| NetBIOS | Windows and NAS computer names and the workgroup |
+| Bonjour / mDNS | Names and services of phones, Macs, TVs, speakers, printers and Chromecasts, with models (`Living Room TV`, `Chromecast Ultra`) |
+| UPnP | Routers, TVs, NAS boxes and media servers: friendly name, maker and model |
+| Hardware address | The maker, from Wireshark's public vendor list (downloaded once a month to `oui.txt`) |
+
+Phones and tablets use a made-up *private address* on each Wi-Fi network, so their maker is unknown. Nothing is sent outside your network and no ports are tried. A big network is scanned in its /22 around this PC (about 1,000 addresses).
+
+Devices are remembered per network (by its router), in `devices.json`. **Rename** gives a device your own name, **Forget** removes it. With **Note new devices** on, a device that shows up for the first time after the network's first scan raises a low alert, also between scans (Windows' list of nearby devices is checked every 5 minutes without sending anything).
+
 ## DNS lookups
 
 *Advanced view.* Every name each program resolved, with the answers and failures. DNS names need full monitoring (administrator).
@@ -163,6 +189,29 @@ Every block is a Windows Firewall rule in the group **Kestryl**. Blocks keep wor
 | **Cut off internet** | Sets the firewall default for outgoing traffic to Block, for emergencies. **Restore internet** undoes it. Parts of Windows with their own allow rules can still connect. |
 
 Remove any rule on the Blocking tab.
+
+**Blocks with an end.** When you block something by hand, choose **For how long** (1 hour to 30 days, or until you remove it). Under **Your blocks**, **Ends** shows when each one goes and lets you change it. Kestryl removes the rule when the time is up (while it runs; a block whose time passed while Kestryl was closed goes at the next start).
+
+**Block profiles.** Make profiles such as *Gaming* or *Public Wi-Fi* and put blocks in them with the **Profile** menu next to each block. Blocks in no profile always apply; blocks in a profile only while that profile is on. Switch profiles at the top of the page. Rules of profiles that are off stay in Windows Firewall, switched off.
+
+**Only one program online** (Advanced view). Pick a running program or type its path, choose how long (15 minutes, 1 hour, 4 hours or until you end it) and optionally **its folder** (a game's launcher and helpers). Every other program, Windows' own included, is cut off and its open IPv4 TCP connections are closed. Still allowed: the PC talking to itself, DNS and DHCP, and Kestryl. A red bar with **End now** shows on every page. It uses a temporary Windows Filtering Platform session, so it also ends when Kestryl quits or crashes and leaves nothing behind. Windows Firewall rules still apply on top. A program that appears in the chosen folder later gets through from its second try. Virtual machines and WSL are not cut off (their traffic does not come from a Windows program).
+
+## Ad and tracker blocking
+
+Pick lists of ad, tracking and malware servers; Kestryl writes their names into a section of its own in Windows' hosts file (between two marker lines), so Windows answers them with `0.0.0.0` for every program, also while Kestryl is closed.
+
+- **Lists**: OISD Small and Peter Lowe's list (recommended, on by default, about 65,000 names together), EasyPrivacy, 1Hosts Lite, StevenBlack Unified, HaGeZi Light and the AdGuard DNS filter (very large). Downloaded once a day straight from their publishers.
+- **Your own lists**: the https:// address of a hosts file, a plain list of names or an adblock DNS list (`||name^`).
+- **Always block / Never block**: single names. **Blocked today** shows the names programs asked for most, with **Allow** to let one through when a site breaks.
+- **Pause** for 10 minutes or an hour, then it comes back by itself.
+
+The hosts file has no wildcards, so a list entry blocks that exact name. Names Windows, Microsoft Defender and Kestryl need are never written (Defender reports a hosts file that blocks Microsoft's own servers). Lists with more than about 120,000 names together can slow Windows' name lookups down. Turning blocking off, or uninstalling Kestryl, removes Kestryl's section; your own lines in the hosts file are never touched. A copy of the file as it was before Kestryl first changed it is kept as `hosts.before-kestryl` in the data folder. Some antivirus programs protect the hosts file; allow Kestryl there if it says it could not write it.
+
+## Ask before connecting
+
+Settings → **Ask before connecting**. When it is on, every program Kestryl has seen going online so far, every program running now and Windows' own programs stay allowed (a Windows program that was not listed gets through from its second try; one in a Windows folder that any program can write to, like `Windows\Temp`, is asked about like any other). Any other program is held back the moment it tries to connect, and a pop-up asks: **Allow** adds it to the allowed list, **Block** makes a Windows Firewall rule so it stays offline even when Kestryl is closed. Programs waiting for an answer are also listed in Settings and in a bar at the top of the window. Remove a program from the allowed list to be asked again.
+
+It uses the Windows Filtering Platform while Kestryl runs: when Kestryl is closed, programs connect as Windows Firewall allows, and asking resumes when Kestryl starts again. A program that an update moves to a new folder is asked about once more.
 
 ## Analytics and telemetry
 
@@ -240,12 +289,15 @@ Shows what **one** chosen program sends inside its encrypted connections: method
 - **Alerts**: upload limit (MB per minute), pop-ups on or off, and from which severity.
 - **Monitoring**: clipboard guard, file monitoring, Start with Windows.
 - **Monitoring** also has **Camera turned on** (a pop-up every time any app or browser tab turns the camera on) and **Microphone turned on** (the same for the microphone; off at first).
-- **Threat lists**: what is loaded and when it was updated, **Update lists now**, and an optional free [abuse.ch](https://auth.abuse.ch/) key that adds ThreatFox.
+- **Threat lists**: what is loaded and when it was updated, **Update lists now**, and a free [abuse.ch](https://auth.abuse.ch/) API key (recommended) that adds ThreatFox, the largest list of stealer and remote-control servers and malware file fingerprints.
 - **Known-safe services**: Google, Microsoft 365, Windows Update and Defender, and Apple. Connections to their own services are tagged and the "unusual destination" alerts (timer check-ins, bare IP addresses, uncommon ports) stay quiet for normal programs; everything else still alerts, and unsigned programs, programs in Temp or Downloads, scripts and Windows tools are never quieted. Switch the feature or single services off, **View** every range, **Test** an address, **Update lists now**. Google Cloud customer ranges are left out on purpose: anyone can rent a server there.
 - **Country data**: status of the DB-IP database and **Update now**.
 - **Theme**: Follow Windows (the default: light or dark like Windows), Kestryl, Dark or Light.
 - **Trusted programs** and **Trusted IPs and domains**.
+- **Ask before connecting**: see [above](#ask-before-connecting).
+- **Dashboard in a browser**: a read-only page with traffic, programs online, alerts, data use and devices, on a port you choose (8787 by default). **Open dashboard** opens it here; with **Other devices on my network** on, phones and computers on the same network can open the link shown (Kestryl adds a Windows Firewall rule for your local network, on Private networks only). The page needs the secret key in its link; **New link** makes old links stop working. Nothing can be changed or blocked from it. It is plain http on your own network, so use it on networks you trust.
 - **Updates**: your version, the newest one and what's new, **Check now**, **Update now**, and the daily check on or off.
+- **Support Kestryl**: Ko-fi, and **Report an issue**, which opens Kestryl's GitHub issue page.
 - **Diagnostics**: mode, events received, dropped events, errors. Useful in bug reports.
 
 ## Where Kestryl keeps its data
@@ -261,6 +313,11 @@ Everything lives in `%LOCALAPPDATA%\Kestryl\`:
 | `geo\country.csv.gz`, `geo\asn.csv.gz` | DB-IP Lite country and ASN databases, refreshed monthly |
 | `safe\*.json` | Google's and Microsoft's published address lists (known-safe services), refreshed daily |
 | `away.json` | The last 30 "while you were away" reports |
+| `usage.json` | Data use per program for the last 13 periods |
+| `devices.json` | Devices seen on each network, with the names you gave them |
+| `oui.txt` | Wireshark's hardware-address vendor list, refreshed monthly |
+| `adblock\*.txt` | Downloaded ad and tracker lists, refreshed daily |
+| `hosts.before-kestryl` | The hosts file as it was before Kestryl's ad blocking first changed it |
 | `kestryl.log` | Errors only |
 
 Never on disk: HTTPS decryption recordings and the decryption certificate's private key. What leaves the PC is listed in [PRIVACY.md](../PRIVACY.md).

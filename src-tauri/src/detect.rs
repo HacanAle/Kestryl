@@ -81,8 +81,92 @@ pub fn is_browser(name: &str) -> bool {
         "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "opera_gx.exe" | "vivaldi.exe"
             | "iexplore.exe" | "arc.exe" | "librewolf.exe" | "waterfox.exe" | "chromium.exe"
             | "msedgewebview2.exe" | "yandex.exe" | "thorium.exe" | "zen.exe"
+            // Firefox relatives
+            | "floorp.exe" | "palemoon.exe" | "basilisk.exe" | "seamonkey.exe" | "mullvadbrowser.exe" | "mercury.exe" | "icecat.exe"
+            // Chromium relatives
+            | "whale.exe" | "dragon.exe" | "iridium.exe" | "slimjet.exe" | "epic.exe" | "maxthon.exe" | "centbrowser.exe"
+            | "360chrome.exe" | "360se.exe" | "qqbrowser.exe" | "sogouexplorer.exe" | "ucbrowser.exe" | "liebao.exe"
+            | "avastbrowser.exe" | "avgbrowser.exe" | "nortonbrowser.exe" | "ccleanerbrowser.exe" | "ccleaner browser.exe"
+            | "supermium.exe" | "ungoogled-chromium.exe" | "sidekick.exe" | "wavebox.exe" | "ghostbrowser.exe" | "duckduckgo.exe"
+            | "min.exe" | "torch.exe" | "srware iron.exe" | "iron.exe" | "comodo dragon.exe" | "kiwi.exe" | "orion.exe"
     )
 }
+
+/// `is_browser`, plus names too generic to trust anywhere: Yandex Browser and Cốc Cốc are
+/// both called browser.exe, so only in their own folders.
+pub fn is_browser_at(name: &str, exe: &str) -> bool {
+    is_browser(name) || (name == "browser.exe" && (exe.contains("\\yandex\\") || exe.contains("\\coccoc\\")))
+}
+
+/// Antivirus engines: they open every file to scan it, and some pass web traffic through
+/// themselves (Kaspersky, ESET, Avast and others check HTTPS). One of these, running from its
+/// own folder under Program Files and signed by its maker, is quiet like Microsoft Defender.
+/// (process name, folder fragment, signer fragments separated by |, product)
+const AV: &[(&str, &str, &str, &str)] = &[
+    ("avp.exe", "\\kaspersky lab\\", "kaspersky", "Kaspersky"),
+    ("avpui.exe", "\\kaspersky lab\\", "kaspersky", "Kaspersky"),
+    ("kavfs.exe", "\\kaspersky lab\\", "kaspersky", "Kaspersky"),
+    ("ekrn.exe", "\\eset\\", "eset", "ESET"),
+    ("egui.exe", "\\eset\\", "eset", "ESET"),
+    ("bdservicehost.exe", "\\bitdefender", "bitdefender", "Bitdefender"),
+    ("vsserv.exe", "\\bitdefender", "bitdefender", "Bitdefender"),
+    ("bdagent.exe", "\\bitdefender", "bitdefender", "Bitdefender"),
+    ("avastsvc.exe", "\\avast software\\", "avast|gen digital", "Avast"),
+    ("aswengsrv.exe", "\\avast software\\", "avast|gen digital", "Avast"),
+    ("avgsvc.exe", "\\avg\\", "avg|avast|gen digital", "AVG"),
+    ("nortonsecurity.exe", "\\norton", "symantec|norton|gen digital", "Norton"),
+    ("ns.exe", "\\norton", "symantec|norton|gen digital", "Norton"),
+    ("nllttoolsvc.exe", "\\norton", "symantec|norton|gen digital", "Norton"),
+    ("mcshield.exe", "\\mcafee", "mcafee", "McAfee"),
+    ("mfemms.exe", "\\mcafee", "mcafee", "McAfee"),
+    ("mfevtps.exe", "\\mcafee", "mcafee", "McAfee"),
+    ("mbamservice.exe", "\\malwarebytes\\", "malwarebytes", "Malwarebytes"),
+    ("mbam.exe", "\\malwarebytes\\", "malwarebytes", "Malwarebytes"),
+    ("sophosfilescanner.exe", "\\sophos\\", "sophos", "Sophos"),
+    ("savservice.exe", "\\sophos\\", "sophos", "Sophos"),
+    ("sophosntpservice.exe", "\\sophos\\", "sophos", "Sophos"),
+    ("coreserviceshell.exe", "\\trend micro\\", "trend micro", "Trend Micro"),
+    ("ntrtscan.exe", "\\trend micro\\", "trend micro", "Trend Micro"),
+    ("avira.servicehost.exe", "\\avira\\", "avira", "Avira"),
+    ("avguard.exe", "\\avira\\", "avira", "Avira"),
+    ("fshoster64.exe", "\\f-secure\\", "f-secure|withsecure", "F-Secure"),
+    ("fshoster32.exe", "\\f-secure\\", "f-secure|withsecure", "F-Secure"),
+    ("psanhost.exe", "\\panda security\\", "panda", "Panda"),
+    ("cmdagent.exe", "\\comodo\\", "comodo|xcitium", "Comodo"),
+    ("a2service.exe", "\\emsisoft", "emsisoft", "Emsisoft"),
+    ("wrsa.exe", "\\webroot\\", "webroot", "Webroot"),
+    ("avkservice.exe", "\\g data\\", "g data", "G DATA"),
+    ("dwservice.exe", "\\dr.web\\", "doctor web", "Dr.Web"),
+    ("spideragent.exe", "\\dr.web\\", "doctor web", "Dr.Web"),
+    ("hipsdaemon.exe", "\\huorong\\", "huorong", "Huorong"),
+    ("zhudongfangyu.exe", "\\360\\", "360|qihoo", "360 Total Security"),
+    ("360tray.exe", "\\360\\", "360|qihoo", "360 Total Security"),
+    ("csfalconservice.exe", "\\crowdstrike\\", "crowdstrike", "CrowdStrike"),
+    ("sentinelagent.exe", "\\sentinelone\\", "sentinel", "SentinelOne"),
+    ("cylancesvc.exe", "\\cylance\\", "cylance|blackberry", "Cylance"),
+    ("quhlpsvc.exe", "\\quick heal\\", "quick heal", "Quick Heal"),
+    ("k7tsmngr.exe", "\\k7 computing\\", "k7 computing", "K7"),
+];
+
+/// The antivirus product this program is, when it is the real thing: the right file name, in
+/// the product's folder under Program Files, signed by its maker. `exe` is lower case.
+pub fn av_engine(name: &str, exe: &str, sig: &str, signer: &str) -> Option<&'static str> {
+    if sig != "signed" || !(exe.starts_with("c:\\program files") || exe.starts_with("c:\\programdata\\")) {
+        return None;
+    }
+    let signer = signer.to_lowercase();
+    AV.iter()
+        .find(|(n, dir, signers, _)| *n == name && exe.contains(dir) && signers.split('|').any(|s| signer.contains(s)))
+        .map(|a| a.3)
+}
+
+/// Root certificates antivirus programs add to check HTTPS: (subject fragment, product).
+pub const AV_ROOTS: &[(&str, &str)] = &[
+    ("kaspersky", "Kaspersky"), ("eset ssl filter", "ESET"), ("avast web/mail shield", "Avast"), ("avg web/mail shield", "AVG"),
+    ("bitdefender personal ca", "Bitdefender"), ("norton web/mail shield", "Norton"), ("sophos", "Sophos"), ("trend micro", "Trend Micro"),
+    ("avira", "Avira"), ("emsisoft", "Emsisoft"), ("g data", "G DATA"), ("dr.web", "Dr.Web"), ("drweb", "Dr.Web"), ("f-secure", "F-Secure"),
+    ("mcafee", "McAfee"), ("panda", "Panda"), ("360", "360 Total Security"), ("huorong", "Huorong"), ("comodo", "Comodo"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DestKind {
@@ -621,6 +705,26 @@ pub struct Rules {
     /// The --simulate demo's threat-list entries: [IP list line, ThreatFox family].
     #[serde(default)]
     pub demo_intel: Vec<String>,
+    // Kept out of the exe as plain text: antivirus reads these words as a PowerShell download
+    // cradle or a clipper (see "_note_av" in rules.json).
+    /// Script hosts in a startup command line.
+    #[serde(default)]
+    pub script_hosts: Vec<String>,
+    /// Hidden, encoded or downloading switches and paths in a startup command line.
+    #[serde(default)]
+    pub script_flags: Vec<String>,
+    /// The same, as a PowerShell -match pattern for scheduled task arguments.
+    #[serde(default)]
+    pub task_args_regex: String,
+    /// Words of Windows' own components that malware borrows for its startup entries.
+    #[serde(default)]
+    pub windows_words: Vec<String>,
+    /// The --simulate demo's hidden, encoded PowerShell command line.
+    #[serde(default)]
+    pub demo_ps_cmd: String,
+    /// What the clipboard guard calls each kind of address (clip.rs codes -> words).
+    #[serde(default)]
+    pub clip_labels: std::collections::HashMap<String, String>,
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
@@ -723,10 +827,12 @@ pub fn is_sync_client(name: &str) -> bool {
     )
 }
 
-/// The program whose job it is to open this kind of file.
-pub fn secret_owner(kind: &str, name: &str, exe: &str) -> bool {
+/// The program whose job it is to open this kind of file. `genuine`: the program is signed, or
+/// installed in Program Files, and not in Temp or Downloads. A browser's name alone is not
+/// enough to read browser passwords and cookies: a stealer can call itself chrome.exe.
+pub fn secret_owner(kind: &str, name: &str, exe: &str, genuine: bool) -> bool {
     let Some(o) = rules().owners.get(kind) else { return false };
-    (o.browser && (is_browser(name) || BROWSER_HELPERS.contains(&name)))
+    (o.browser && genuine && (is_browser_at(name, exe) || BROWSER_HELPERS.contains(&name)))
         || (o.sync && is_sync_client(name))
         || o.names.iter().any(|n| n == name)
         || o.prefix.iter().any(|p| name.starts_with(p.as_str()))
@@ -954,6 +1060,33 @@ mod tests {
         rules().samples.iter().find(|(k, _)| k == kind).map(|(_, p)| p.clone()).expect("sample in rules.json")
     }
 
+    /// Words antivirus matches as a PowerShell download cradle, a Meterpreter stager or a
+    /// clipper stay in rules.json (compressed into the exe), never in a Rust string. Built from
+    /// pieces here so this test does not put them in the test binary either.
+    #[test]
+    fn av_trigger_words_stay_out_of_the_exe() {
+        let words: Vec<String> = [("download", "string"), ("from", "base64"), ("invoke-", "expression"), ("SQBFAF", "gA"), ("-w hidden ", "-enc"), ("Bitcoin ", "address"), ("wallet ", "address"), ("X509", "Store('Root'")]
+            .iter()
+            .map(|(a, b)| format!("{a}{b}").to_lowercase())
+            .collect();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        for f in std::fs::read_dir(dir).unwrap().flatten() {
+            let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+            for (n, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                let l = line.to_lowercase();
+                for w in &words {
+                    assert!(!l.contains(w.as_str()), "{}:{}: \"{w}\" belongs in ui/rules.json", f.path().display(), n + 1);
+                }
+            }
+        }
+        let r = rules();
+        assert!(!r.script_flags.is_empty() && !r.script_hosts.is_empty() && !r.windows_words.is_empty() && !r.task_args_regex.is_empty());
+        assert!(!r.demo_ps_cmd.is_empty() && r.clip_labels.len() >= 10);
+    }
+
     #[test]
     fn secret_files() {
         assert!(rules().secrets.len() >= 15, "rules.json loaded");
@@ -961,10 +1094,18 @@ mod tests {
             let got = secret_file(&path.to_lowercase()).map(|s| s.kind).unwrap_or("none");
             assert_eq!(got, kind, "{path}");
         }
-        assert!(secret_owner("passwords", "chrome.exe", ""));
-        assert!(!secret_owner("passwords", "updater.exe", ""));
+        assert!(secret_owner("passwords", "chrome.exe", "", true));
+        assert!(!secret_owner("passwords", "chrome.exe", r"c:\users\a\appdata\local\temp\chrome.exe", false), "a fake chrome.exe");
+        assert!(!secret_owner("passwords", "updater.exe", "", true));
+        assert!(secret_owner("cookies", "browser.exe", r"c:\users\a\appdata\local\yandex\yandexbrowser\application\browser.exe", true));
+        assert!(!secret_owner("cookies", "browser.exe", r"c:\users\a\downloads\browser.exe", true));
+        assert!(secret_owner("passwords", "floorp.exe", "", true));
         let tdir = &rules().owners["telegram"].dirs[0];
-        assert!(secret_owner("telegram", "updater.exe", &format!(r"c:\users\a\appdata\roaming{tdir}updater.exe")));
+        assert!(secret_owner("telegram", "updater.exe", &format!(r"c:\users\a\appdata\roaming{tdir}updater.exe"), false));
+        assert_eq!(av_engine("avp.exe", r"c:\program files (x86)\kaspersky lab\kaspersky 21.3\avp.exe", "signed", "AO Kaspersky Lab"), Some("Kaspersky"));
+        assert_eq!(av_engine("avp.exe", r"c:\users\a\appdata\roaming\kaspersky lab\avp.exe", "signed", "AO Kaspersky Lab"), None, "not in Program Files");
+        assert_eq!(av_engine("avp.exe", r"c:\program files (x86)\kaspersky lab\avp.exe", "unsigned", ""), None);
+        assert_eq!(av_engine("avp.exe", r"c:\program files (x86)\kaspersky lab\avp.exe", "signed", "Evil Corp"), None, "wrong signer");
         assert!(file_silent("msmpeng.exe", r"c:\programdata\microsoft\windows defender\platform\4.18\msmpeng.exe"));
         assert!(!file_silent("msmpeng.exe", r"c:\users\a\appdata\roaming\msmpeng.exe"));
         assert!(user_doc(r"c:\users\a\documents\taxes 2025.pdf"));

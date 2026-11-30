@@ -73,6 +73,10 @@ const RULES = {
   clipboard_swap: 'Copied wallet or bank numbers swapped',
   decrypt_session: 'HTTPS decryption started or ended',
   decrypt_password: 'HTTPS decryption password',
+  ask_connect: 'New programs asking to go online',
+  data_limit: 'Data limits',
+  only_app: 'Only one program online',
+  new_device: 'New devices on your network',
 };
 // Ports for incoming connections in History (the live tables get the name from Kestryl).
 const SVC = { 3389: 'Remote Desktop', 445: 'file sharing (SMB)', 139: 'file sharing (NetBIOS)', 22: 'SSH', 23: 'Telnet', 5900: 'VNC', 5985: 'WinRM', 5986: 'WinRM', 80: 'web', 443: 'web (HTTPS)', 7680: 'Delivery Optimization', 5357: 'network discovery' };
@@ -274,7 +278,7 @@ function drawChart(hist) {
   g.beginPath(); path(0, umax); g.strokeStyle = cssv('--accent'); g.lineWidth = 1.5; g.lineJoin = 'round'; g.stroke();
 }
 
-const TITLES = { status: 'Status', activity: 'Activity', connections: 'Connections', alerts: 'Alerts', history: 'History', dns: 'DNS lookups', network: 'Network', blocked: 'Blocking', settings: 'Settings', places: 'Where data went', decrypt: 'HTTPS decryption' };
+const TITLES = { status: 'Status', activity: 'Activity', connections: 'Connections', alerts: 'Alerts', history: 'History', dns: 'DNS lookups', network: 'Network', blocked: 'Blocking', settings: 'Settings', places: 'Where data went', decrypt: 'HTTPS decryption', data: 'Data use', devices: 'Devices on your network', adblock: 'Ad and tracker blocking' };
 function pageSub() {
   const s = state.snap;
   switch (state.tab) {
@@ -288,6 +292,10 @@ function pageSub() {
     case 'blocked': return 'Windows Firewall rules made by Kestryl';
     case 'places': return 'The countries and companies your programs sent data to';
     case 'decrypt': return 'Read what one program sends inside its encrypted connections';
+    case 'data': return 'Internet data per program, per month or billing period, with limits';
+    case 'devices': return 'Phones, computers, TVs, printers and other devices on this network';
+    case 'adblock': return 'Lists of ad and tracking servers, blocked for every program';
+    case 'settings': return 'Alerts, protection, lists, theme and updates';
     default: return '';
   }
 }
@@ -320,10 +328,13 @@ function renderTop() {
   if (s.etw_error) b.push(`<div class="banner bad">Kernel network tracing could not start: ${esc(s.etw_error)}</div>`);
   if (s.health && s.health.net === false) b.push(`<div class="banner bad"><b>Network monitoring was stopped by another program.</b> Kestryl is restarting it; see Alerts.</div>`);
   if (state.rules && state.rules.cut_off) b.push(`<div class="banner bad"><b>Internet is cut off.</b> Programs cannot connect until you restore it.</div>`);
+  if (s.only) b.push(`<div class="banner bad"><i class="ic">&#xE72E;</i><span><b>Only ${esc(s.only.name)}${s.only.dirs && s.only.dirs.length ? ' and its folder' : ''}</b> can go online. Every other program is cut off${s.only.until ? `, for <b class="num" id="bn-only"></b> more` : ' until you end it'}.</span><div class="grow"></div><button class="btn sm" data-bn="only-end">End now</button></div>`);
+  if (s.ask_pending) b.push(`<div class="banner warn"><span><b>${s.ask_pending === 1 ? 'A new program is' : s.ask_pending + ' new programs are'} waiting to go online.</b> Ask before connecting holds ${s.ask_pending === 1 ? 'it' : 'them'} back until you answer.</span><div class="grow"></div><button class="btn sm" data-bn="ask">Answer</button></div>`);
   if (state.rules && state.rules.firewall_off.length) b.push(`<div class="banner warn">Windows Firewall is off for ${esc(state.rules.firewall_off.join(', '))}, so blocks don't apply there.</div>`);
   if (s.learning) b.push(`<div class="banner">Learning which programs normally go online. "First time online" alerts start after 10 minutes.</div>`);
   setHtml($('#banners'), b.join(''));
   if (dec && $('#bn-left')) $('#bn-left').textContent = mmss(dec.until - Date.now());
+  if (s.only && s.only.until && $('#bn-only')) $('#bn-only').textContent = mmss(s.only.until - Date.now());
 
   const cnt = $('#alert-count');
   cnt.textContent = s.unread ? (s.unread > 99 ? '99+' : s.unread) : '';
@@ -343,6 +354,8 @@ $('#banners').onclick = async e => {
   if (!b) return;
   if (b.dataset.bn === 'open') switchTab('decrypt');
   if (b.dataset.bn === 'stop' && (await act('decrypt_stop', {}, b))) { tick(); if (state.tab === 'decrypt') loadDecrypt(); }
+  if (b.dataset.bn === 'only-end' && (await act('only_stop', {}, b))) { tick(); loadRules(); }
+  if (b.dataset.bn === 'ask') { switchTab('settings'); setTimeout(() => { const el = $('#set-ask'); if (el) el.scrollIntoView({ block: 'start' }); }, 80); }
 };
 
 $('#cutoff').onclick = async e => {
@@ -372,6 +385,7 @@ function procTags(p) {
   if (p.secrets) t.push('<span class="tag high">opened passwords</span>');
   if (p.incoming) t.push(`<span class="tag">${p.incoming} incoming</span>`);
   if (p.trust_broken) t.push('<span class="tag high">changed since trusted</span>');
+  if (p.av) t.push(`<span class="tag ok hint" data-pop="${esc(p.av)}, your antivirus: it opens files to scan them and may check web traffic, so it never raises alerts. Recognised by its file name, its folder under Program Files and its maker's signature.">antivirus</span>`);
   if (p.trusted) t.push('<span class="tag ok">trusted</span>');
   if (p.exited) t.push('<span class="tag">exited</span>');
   if (p.alerts) t.push(`<span class="tag high">${p.alerts} alert${p.alerts > 1 ? 's' : ''}</span>`);
@@ -391,8 +405,8 @@ const COLS = [
 function renderActivity() {
   const s = state.snap;
   const q = $('#proc-q').value.trim().toLowerCase();
-  const inet = $('#inet-only').checked;
-  let rows = s.procs.filter(p => (!inet || p.internet) && (!q || p.name.toLowerCase().includes(q) || p.exe.toLowerCase().includes(q) || friendly(p).toLowerCase().includes(q) || String(p.pid) === q));
+  const sc = $('#act-scope').dataset.value;
+  let rows = s.procs.filter(p => (sc === 'all' || (sc === 'internet' ? p.internet : p.lan)) && (!q || p.name.toLowerCase().includes(q) || p.exe.toLowerCase().includes(q) || friendly(p).toLowerCase().includes(q) || String(p.pid) === q));
   const { key, dir } = state.sort;
   const val = p => (key === 'activity' ? p.rate_out * 4 + p.rate_in + p.last / 1e9 : key === 'name' || key === 'signer' ? (p[key] || '').toLowerCase() : p[key]);
   rows.sort((a, b) => (val(a) > val(b) ? dir : val(a) < val(b) ? -dir : 0));
@@ -409,7 +423,7 @@ function renderActivity() {
       <td class="r num">${p.open}<span class="muted"> / ${p.flows}</span></td>
       <td>${sigChip(p)}</td>
       <td class="r num muted">${ago(p.last)}</td></tr>`).join('');
-  $('#procs').innerHTML = head + '<tbody>' + (body || `<tr><td colspan="8" class="empty">${s.mode === 'starting' ? 'Starting…' : 'No programs have used the network yet.'}</td></tr>`) + '</tbody>';
+  setHtml($('#procs'), head + '<tbody>' + (body || `<tr><td colspan="8" class="empty">${s.mode === 'starting' ? 'Starting…' : !s.procs.length ? 'No programs have used the network yet.' : q ? `No program matches "${esc(q)}".` : sc === 'lan' ? 'No program has talked to your local network yet.' : sc === 'internet' ? 'No program has used the internet yet.' : 'No programs have used the network yet.'}</td></tr>`) + '</tbody>');
 }
 
 // ---------------------------------------------------------------- activity graph
@@ -522,12 +536,17 @@ $('#procs').onclick = e => {
   if (tr) { state.sel = +tr.dataset.pid; renderActivity(); renderDetail(true); }
 };
 $('#proc-q').oninput = renderActivity;
-$('#inet-only').onchange = renderActivity;
+$('#act-scope').oninput = renderActivity;
 
 const dirTag = f => (f.inb ? ` <span class="tag ${f.scope === 'internet' ? 'med' : ''}" title="Another device connected to this PC">incoming</span>` : '');
 const peekBtn = f => `<button class="btn sm" data-a="peek" data-v="${esc(f.ip)}" data-port="${f.port}" data-name="${esc(f.name || '')}" data-dom="${esc(f.domain || '')}" title="Capture this traffic for a few seconds and show what it is">Peek</button>`;
 
 const flowKey = f => `${f.pid}|${f.ip}|${f.port}|${f.inb ? 1 : 0}`;
+// "encrypted (TLS)" -> a lock and "TLS"; "plain text" stays a warning word. Full text on hover.
+const encShort = e => {
+  const m = /^encrypted \((.+)\)$/.exec(e || '');
+  return m ? `<span class="enc"><i class="ic">&#xE72E;</i>${esc(m[1])}</span>` : /^plain/.test(e || '') ? '<span class="enc plain">plain text</span>' : esc(e || '–');
+};
 function flowRows(flows, withProc) {
   return flows.map(f => {
     const where = placeOf(f);
@@ -536,9 +555,9 @@ function flowRows(flows, withProc) {
     return `<tr class="click ${f.open ? '' : 'dim'} ${state.connSel === flowKey(f) ? 'sel' : ''}" data-fk="${esc(flowKey(f))}">
       ${withProc ? `<td>${sw(f.name)}<span class="pn"><span class="pname">${esc(f.name)}</span> <span class="sub">${f.pid}</span></span></td>` : ''}
       <td class="wrap">${dest}${trustTag(f)}${safeTag(f)}</td>
-      <td class="num">${f.port}${f.service ? ` <span class="sub">${esc(f.service)}</span>` : ''}${f.inb ? ' <span class="sub">on this PC</span>' : ''}</td>
+      <td class="num wrap pcol">${f.port}${f.service ? ` <span class="sub">${esc(f.service)}</span>` : ''}${f.inb ? ' <span class="sub">on this PC</span>' : ''}</td>
       ${withProc ? `<td class="num">${f.proto.toUpperCase()}</td>` : ''}
-      <td class="sub">${esc(f.enc)}</td>
+      <td class="sub ecol" title="${esc(f.enc)}" data-sv="${esc(f.enc)}">${encShort(f.enc)}</td>
       <td class="r num ${f.rate_out ? 'live' : ''}">${fmtB(f.out)}</td>
       <td class="r num">${fmtB(f.in)}</td>
       ${withProc ? `<td class="r num ${f.rate_out ? 'live' : 'zero'}">${fmtR(f.rate_out)}</td>` : ''}
@@ -674,7 +693,8 @@ async function renderDetailFlows() {
   const scanState = !sc ? '<span class="sub">not scanned yet</span>'
     : sc.state === 'threat' ? `<span class="tag high">${esc(sc.threat)}</span>`
     : sc.state === 'clean' ? `<span class="tag ok">no threats</span><span class="sub">${ago(sc.t)}</span>`
-    : sc.state === 'running' ? '<span class="sub">scanning…</span>' : `<span class="sub">${esc(sc.err)}</span>`;
+    : sc.state === 'running' ? '<span class="sub">scanning…</span>'
+    : sc.state === 'skipped' ? `<span class="tag">fingerprint checked</span><span class="sub">${esc(sc.err)}</span>` : `<span class="sub">${esc(sc.err)}</span>`;
   setHtml($('#d-scan'), p && p.exe ? `<div class="scanbox"><div class="l1"><b>Microsoft Defender</b>${scanState}<div class="grow"></div>
       <button class="btn sm" data-d="scan" ${sc && sc.state === 'running' ? 'disabled' : ''}>${sc && sc.state !== 'running' ? 'Scan again' : 'Scan file'}</button>
       ${sc && sc.sha256 ? '<button class="btn sm" data-d="vt" title="Opens this file\'s VirusTotal page in your browser. Only its fingerprint (SHA-256) is sent, nothing else.">VirusTotal</button>' : ''}</div>
@@ -684,13 +704,13 @@ async function renderDetailFlows() {
       <div class="l2"><span class="sub mono">${esc(h.path)}</span></div></div>`).join('')}
     ${docs && docs.n ? `<div class="dest"><div class="l1"><span class="dn">${docs.n} of your documents or photos${docs.collected ? ' (counts as collecting)' : ''}</span></div>
       <div class="l2"><span class="sub mono">${docs.sample.map(esc).join('<br>')}</span></div></div>` : ''}</div>` : '');
-  box.innerHTML = flows.map(f => `<div class="dest ${f.open ? '' : 'dim'}">
+  setHtml(box, flows.map(f => `<div class="dest ${f.open ? '' : 'dim'}">
       <div class="l1"><span class="dn">${esc(f.domain || f.ip)}${trustTag(f)}${dirTag(f)}${analyticsTag(f)}</span>
         <span class="num ${f.rate_out ? 'live' : ''}">${fmtB(f.out)} out</span><span class="num muted">${fmtB(f.in)} in</span>
         <span class="st">${f.open ? 'open' : ago(f.last)}</span></div>
       <div class="l2"><span class="sub">${f.host ? `<span class="hint" data-pop="${esc(HOST_NOTE)}">${esc(placeOf(f))}</span>` : esc(placeOf(f))}<span class="mono adv">${placeOf(f) ? ' · ' : ''}${f.domain ? esc(f.ip) + ' · ' : ''}${f.proto.toUpperCase()} ${f.port}${f.service ? ' ' + esc(f.service) : ''} · ${esc(f.enc)}</span></span>
         ${f.scope === 'internet' ? `<span class="adv"><button class="btn sm" data-a="info" data-v="${esc(f.ip)}">IP info</button>${peekBtn(f)}</span>${trustBtn(f)}<button class="btn sm adv" data-a="ip" data-v="${esc(f.ip)}">Block IP</button>${f.domain ? `<button class="btn sm" data-a="dom" data-v="${esc(f.domain)}">Block site</button>` : ''}` : `<span class="adv">${f.scope === 'lan' ? peekBtn(f) : ''}</span>${trustBtn(f)}<span class="sub">${f.scope === 'lan' ? 'local network' : esc(f.scope)}</span>`}</div>
-    </div>`).join('') || '<div class="empty">No destinations yet.</div>';
+    </div>`).join('') || '<div class="empty">No destinations yet.</div>');
 }
 
 // ---------------------------------------------------------------- connections
@@ -710,8 +730,8 @@ async function renderConnections() {
     (!q || f.name.toLowerCase().includes(q) || f.domain.includes(q) || f.ip.includes(q) || String(f.port) === q));
   $('#conn-sum').textContent = `${rows.length} of ${flows.length}`;
   state.connSub = `${flows.filter(f => f.open).length} open, ${flows.length} in the last 15 minutes`;
-  $('#conns').innerHTML = `<thead><tr><th>Program</th><th>Remote address</th><th>Port</th><th>Proto</th><th>Encryption</th><th class="r">Sent</th><th class="r">Received</th><th class="r">Upload</th><th>Status</th></tr></thead><tbody>` +
-    (flowRows(rows, true) || '<tr><td colspan="9" class="empty">Nothing matches.</td></tr>') + '</tbody>';
+  setHtml($('#conns'), `<thead><tr><th>Program</th><th>Remote address</th><th>Port</th><th>Proto</th><th>Encryption</th><th class="r">Sent</th><th class="r">Received</th><th class="r">Upload</th><th>Status</th></tr></thead><tbody>` +
+    (flowRows(rows, true) || '<tr><td colspan="9" class="empty">Nothing matches.</td></tr>') + '</tbody>');
   renderConnInfo(flows.find(f => flowKey(f) === state.connSel));
 }
 
@@ -811,7 +831,8 @@ function renderAlerts() {
     <div class="actions">
       ${a.rule === 'update' ? `${(state.update || {}).can_install ? '<button class="btn primary" data-t="upd-install">Update now</button>' : ''}<button class="btn" data-t="upd-page">${(state.update || {}).can_install ? 'Release page' : 'Open download page'}</button>` : ''}
       ${a.system && a.rule !== 'update' ? '<button class="btn" data-t="status">Open Status</button>' : ''}
-      ${a.exe ? '<button class="btn dangerf" data-t="app">Block app</button>' : ''}
+      ${a.rule === 'ask_connect' ? '<button class="btn primary" data-t="ask-allow">Allow</button><button class="btn dangerf" data-t="ask-block">Block</button>' : ''}
+      ${a.exe && a.rule !== 'ask_connect' ? '<button class="btn dangerf" data-t="app">Block app</button>' : ''}
       ${a.domain ? `<button class="btn danger" data-t="dom">Block ${esc(a.domain)}</button>` : ''}
       ${a.ip ? `<button class="btn danger adv" data-t="ip">Block ${esc(a.ip)}</button>` : ''}
       ${a.ip ? '<button class="btn adv" data-t="info">IP info</button>' : ''}
@@ -856,6 +877,7 @@ $('#alert-list').onclick = async e => {
     return renderAlerts();
   }
   if (t === 'app') blockApp(a.exe, a.pid, a.name, el);
+  if (t === 'ask-allow' || t === 'ask-block') { if (await act('ask_answer', { exe: a.exe, allow: t === 'ask-allow' }, el)) { loadAlerts(true); loadRules(); } }
   if (t === 'dom') blockDomain(a.domain, el);
   if (t === 'ip') blockIp(a.ip, el);
   if (t === 'info') ipInfo(a.ip);
@@ -899,12 +921,12 @@ async function renderDns() {
   const rows = await invoke('dns');
   const q = $('#dns-q').value.trim().toLowerCase();
   const f = rows.filter(r => !q || r.name.includes(q) || r.proc.toLowerCase().includes(q) || r.answers.some(a => a.includes(q)));
-  $('#dns').innerHTML = `<thead><tr><th>Time</th><th>Program</th><th>Name</th><th>Answer</th><th>Result</th><th></th></tr></thead><tbody>` +
+  setHtml($('#dns'), `<thead><tr><th>Time</th><th>Program</th><th>Name</th><th>Answer</th><th>Result</th><th></th></tr></thead><tbody>` +
     (f.slice(0, 600).map(r => `<tr><td class="num muted">${clock(r.t)}</td><td>${esc(r.proc)} <span class="sub">${r.pid}</span></td>
       <td class="wrap">${esc(r.name)}</td><td class="num wrap muted">${esc(r.answers.slice(0, 4).join(', '))}${r.answers.length > 4 ? ' …' : ''}</td>
       <td class="sub">${esc(DNS_STATUS[r.status] || 'error ' + r.status)}</td>
       <td>${r.flag ? `<span class="tag med">${esc(r.flag)}</span>` : ''}</td></tr>`).join('') ||
-      `<tr><td colspan="6" class="empty">${state.snap && state.snap.mode === 'full' ? 'No lookups yet.' : 'DNS lookups are only visible in full monitoring (run as administrator).'}</td></tr>`) + '</tbody>';
+      `<tr><td colspan="6" class="empty">${state.snap && state.snap.mode === 'full' ? 'No lookups yet.' : 'DNS lookups are only visible in full monitoring (run as administrator).'}</td></tr>`) + '</tbody>');
 }
 $('#dns-q').oninput = renderDns;
 
@@ -957,7 +979,7 @@ function closeInfo(l, svcs) {
     return ['no, Windows', `${l.name} is a core part of Windows. Ending it crashes or logs off Windows. It only accepts Windows' own internal calls.` +
       (l.exposed ? ' Block incoming if you want to shut it off from other devices.' : ''), false];
   if (n === 'svchost.exe' || svcs.length)
-    return ['service', `Windows service${svcs.length > 1 ? 's' : ''}: ${svcs.length ? svcs.join(', ') : 'unknown (press refresh under Connection settings)'}.\n` +
+    return ['service', `Windows service${svcs.length > 1 ? 's' : ''}: ${svcs.length ? svcs.join(', ') : 'unknown (press Refresh under Connection settings)'}.\n` +
       `Don't end ${l.name}: it hosts ${n === 'svchost.exe' ? 'services' : 'a service'} that Windows restarts or needs. To close the port, stop and disable the service in Services (Win+R → services.msc), only if you know you don't need that feature` +
       (l.exposed ? ', or use Block incoming.' : '.'), false];
   if (!l.exposed)
@@ -975,23 +997,113 @@ function addrInfo(addr) {
   return [short, list.map(a => `${a}  ·  ${why(a)}`).join('\n')];
 }
 
-// Replace a container's HTML only when it changed, keeping its scroll position.
+// Replaces a container's HTML only when it changed, keeping what the user was looking at: the
+// scroll position of the page and of every list inside it, open <details> (help notes, "Show
+// all" lists, Details rows), and the text field being typed in. While text inside the container
+// is selected (copying an address) it is left alone until the selection ends.
+// Everything is put back before the browser lays the page out again, so nothing jumps.
+const SCROLL_KEEP = '.box, .tbox, .alist, .adet, .ilist, .dlist, .cinfo, .more, .plbody, [data-keep-scroll]';
+function scrollKey(x, i) { return x.id ? '#' + x.id : x.dataset.k ? 'k:' + x.dataset.k : x.dataset.h ? 'h:' + x.dataset.h : 'i:' + i; }
+
+// ---------------------------------------------------------------- sortable tables
+// Every table with column headers sorts by a click on a header, a second click the other way.
+// The choice is kept per table (also across restarts) and applied again each time the page
+// redraws the table. Sizes, speeds, "5m ago", counts, IP addresses and text each sort as what
+// they are; empty cells ("–") always go last. Activity has its own sorter (th[data-k]).
+const TSORT = (() => { try { return JSON.parse(localStorage.getItem('kestryl-tsort') || '{}') || {}; } catch (e) { return {}; } })();
+const tHeads = t => (t.tHead ? [...t.tHead.rows[0]?.cells || []] : []);
+const tKey = t => t.id || `${(t.closest('section') || {}).id || ''}:${tHeads(t).map(th => th.textContent.replace(/[↑↓]/g, '').trim()).join('|')}`;
+const SIZE = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824, TB: 1099511627776 };
+const AGO = { s: 1, m: 60, min: 60, h: 3600, d: 86400 };
+function cellVal(td) {
+  if (!td) return null;
+  if (td.dataset.sv !== undefined) { const n = Number(td.dataset.sv); return td.dataset.sv !== '' && !isNaN(n) ? n : td.dataset.sv.toLowerCase(); }
+  const t = td.textContent.replace(/\s+/g, ' ').trim();
+  if (!t || /^[–—-]$/.test(t) || t === 'never') return null;
+  let m;
+  if ((m = /^~?([\d.,]+)\s*(B|KB|MB|GB|TB)(\/s)?(?![a-z])/i.exec(t))) return parseFloat(m[1].replace(/,/g, '')) * SIZE[m[2].toUpperCase()];
+  // "5m ago": newer is bigger, so the first (descending) click puts the newest first
+  if (t === 'now') return 0;
+  if ((m = /^(\d+)\s*(s|min|m|h|d)\b.*ago/.exec(t))) return -m[1] * AGO[m[2]];
+  if ((m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/.exec(t))) return ((+m[1] * 256 + +m[2]) * 256 + +m[3]) * 256 + +m[4];
+  if ((m = /^[~≈]?(-?\d[\d,]*(?:\.\d+)?)(?=\s|%|\/|$)/.exec(t))) return parseFloat(m[1].replace(/,/g, ''));
+  return t.toLowerCase();
+}
+function cmpVal(a, b) {
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  if (typeof a !== typeof b) return typeof a === 'number' ? -1 : 1;
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+}
+function sortTable(t) {
+  const heads = tHeads(t);
+  if (!heads.length || heads.some(th => th.dataset.k)) return;
+  heads.forEach(th => th.classList.toggle('ts', !!th.textContent.trim()));
+  const s = TSORT[tKey(t)];
+  heads.forEach((th, i) => { th.classList.toggle('ts-asc', !!s && s.i === i && s.d > 0); th.classList.toggle('ts-desc', !!s && s.i === i && s.d < 0); });
+  const body = t.tBodies[0];
+  if (!s || !body) return;
+  const groups = [];
+  for (const tr of [...body.rows]) {
+    if (tr.classList.contains('subrows') && groups.length) groups[groups.length - 1].push(tr);
+    else groups.push([tr]);
+  }
+  if (groups.length < 2 || groups.some(g => g[0].cells.length === 1 && g[0].cells[0].colSpan > 1)) return;
+  const v = groups.map((g, k) => [cellVal(g[0].cells[s.i]), k, g]);
+  v.sort((a, b) => (a[0] === null || b[0] === null ? (a[0] === null) - (b[0] === null) : cmpVal(a[0], b[0]) * s.d) || a[1] - b[1]);
+  if (v.every((x, k) => x[1] === k)) return;
+  body.append(...v.flatMap(x => x[2]));
+}
+function sortTables(el) {
+  if (!el) return;
+  if (el.matches && el.matches('table.grid')) sortTable(el);
+  el.querySelectorAll && el.querySelectorAll('table.grid').forEach(sortTable);
+}
+document.addEventListener('click', e => {
+  const th = e.target.closest('table.grid > thead th.ts');
+  if (!th) return;
+  const t = th.closest('table'), i = th.cellIndex, k = tKey(t), cur = TSORT[k];
+  // First click: names A→Z, numbers and times biggest/newest first. Then the other way.
+  const first = (() => { const td = [...(t.tBodies[0]?.rows || [])].map(r => cellVal(r.cells[i])).find(x => x !== null); return typeof td === 'number' ? -1 : 1; })();
+  TSORT[k] = { i, d: cur && cur.i === i ? -cur.d : first };
+  try { localStorage.setItem('kestryl-tsort', JSON.stringify(TSORT)); } catch (err) { /* storage blocked */ }
+  sortTable(t);
+});
 function setHtml(el, html) {
-  if (!el || el._html === html) return;
+  if (!el || el._html === html) return false;
+  const sel = window.getSelection && getSelection();
+  if (el._html !== undefined && sel && !sel.isCollapsed && sel.rangeCount && el.contains(sel.anchorNode)) return false;
   if (pop.anchor && el.contains(pop.anchor)) hidePop();
-  const x = el.scrollLeft;
+  const outer = [];
+  for (let p = el; p && p !== document.body; p = p.parentElement) if (p.scrollTop || p.scrollLeft) outer.push([p, p.scrollTop, p.scrollLeft]);
+  const inner = $$(SCROLL_KEEP, el).map((x, i) => [scrollKey(x, i), x.scrollTop, x.scrollLeft]).filter(x => x[1] || x[2]);
+  const open = $$('details[open]', el).map(d => d.dataset.h || d.dataset.k).filter(Boolean);
+  const f = document.activeElement;
+  const focus = f && f !== el && el.contains(f) && f.id && /^(INPUT|TEXTAREA|SELECT)$/.test(f.tagName)
+    ? { id: f.id, v: f.value, s: f.selectionStart, e: f.selectionEnd, text: !/^(checkbox|radio|button|submit)$/.test(f.type) } : null;
+  const kept = $$('input[data-keep], textarea[data-keep]', el).filter(x => x.id && x.value).map(x => [x.id, x.value]);
   el._html = html;
   el.innerHTML = html;
-  el.scrollLeft = x;
+  sortTables(el);
+  open.forEach(k => { const d = el.querySelector(`details[data-h="${CSS.escape(k)}"], details[data-k="${CSS.escape(k)}"]`); if (d) d.open = true; });
+  kept.forEach(([id, v]) => { const x = el.querySelector('#' + CSS.escape(id)); if (x && !x.value) x.value = v; });
+  if (focus) {
+    const x = el.querySelector('#' + CSS.escape(focus.id));
+    if (x) {
+      if (focus.text) x.value = focus.v;
+      x.focus({ preventScroll: true });
+      try { if (focus.text && focus.s != null) x.setSelectionRange(focus.s, focus.e); } catch (e) { /* not a text field */ }
+    }
+  }
+  const now = $$(SCROLL_KEEP, el);
+  for (const [k, t, l] of inner) {
+    const x = now.find((y, i) => scrollKey(y, i) === k);
+    if (x) { x.scrollTop = t; x.scrollLeft = l; }
+  }
+  for (const [p, t, l] of outer) { p.scrollTop = t; p.scrollLeft = l; }
+  return true;
 }
-
-// setHtml that also keeps open <details> (help notes, Details rows) open.
-function keepOpen(el, html) {
-  if (!el) return;
-  const open = $$('details[open]', el).map(d => d.dataset.h || d.dataset.k).filter(Boolean);
-  setHtml(el, html);
-  open.forEach(k => { const d = el.querySelector(`details[data-h="${k}"], details[data-k="${k}"]`); if (d) d.open = true; });
-}
+// Older name; setHtml keeps <details> open itself now.
+const keepOpen = setHtml;
 
 function netSkeleton() {
   $('#network').innerHTML = `<div class="page wide">
@@ -1004,10 +1116,10 @@ function netSkeleton() {
       '<b>Worth a look</b>: Up stays high while you are not uploading anything (no backup, sync, video call or game). Open Activity and sort by Upload to see which program it is.',
     ])}
     <div class="box" id="net-ad"></div>
-    <h2>Connection settings <button class="link" id="net-refresh" style="font-size:12px;font-weight:400;margin-left:8px">refresh</button></h2>
+    <h2>Connection settings <button class="btn sm" id="net-refresh" style="font-weight:500;margin-left:4px"><i class="ic">&#xE72C;</i>Refresh</button></h2>
     <p class="lead">Gateway (your router) and DNS servers decide where traffic and name lookups go; unexpected DNS servers can mean hijacking.</p>
     ${help('net-cfg', [
-      'Read once when you open the tab. Press <b>refresh</b> after switching Wi-Fi or turning a VPN on or off.',
+      'Read once when you open the tab. Press <b>Refresh</b> after switching Wi-Fi or turning a VPN on or off.',
       '<b>Network</b>: the name Windows gave this network, and its type. <b>Public</b> hides this PC from other devices (right for cafés, hotels, airports). <b>Private</b> allows file sharing and discovery (home or office). Change it in Windows Settings → Network &amp; internet → your adapter → Network profile type.',
       '<b>IPv4</b>: this PC\'s address and the size of the network (/24 = up to 254 devices).',
       '<b>Gateway</b>: your router, where all internet traffic leaves. Normally on the same network as your IPv4, often ending in .1.',
@@ -1061,7 +1173,7 @@ async function renderNetwork() {
   setHtml($('#net-cfg'), x && x.error ? `<div class="empty">${esc(x.error)}</div>` : !x ? '<div class="empty">Loading…</div>' :
     `<table class="grid"><thead><tr><th>Interface</th><th>Network</th><th>IPv4</th><th>Gateway</th><th>DNS servers</th></tr></thead><tbody>${cfg}</tbody></table>`);
   const nb = x && x.neighbors ? x.neighbors.map(d => `<tr><td class="num">${esc(d.ip)}</td><td class="num">${esc(d.mac)}</td><td class="sub">${esc(d.state)}</td><td class="sub">${esc(d.iface)}</td></tr>`).join('') : '';
-  setHtml($('#net-arp'), !x || x.error ? '<div class="empty">–</div>' : nb ? `<table class="grid"><thead><tr><th>IP</th><th>MAC</th><th>State</th><th>Interface</th></tr></thead><tbody>${nb}</tbody></table>` : '<div class="empty">None seen.</div>');
+  setHtml($('#net-arp'), !x ? '<div class="empty">Loading…</div>' : x.error ? `<div class="empty">Windows did not give the list of nearby devices${typeof x.error === 'string' ? `: ${esc(x.error)}` : ''}.</div>` : nb ? `<table class="grid"><thead><tr><th>IP</th><th>MAC</th><th>State</th><th>Interface</th></tr></thead><tbody>${nb}</tbody></table>` : '<div class="empty">None seen.</div>');
 
   const svc = {};
   for (const s of (x && x.services) || []) (svc[s.pid] = svc[s.pid] || []).push(`${s.display} (${s.name})`);
@@ -1115,33 +1227,76 @@ async function onListenerAction(e) {
 // ---------------------------------------------------------------- blocking
 
 async function loadRules() {
-  try { state.rules = await invoke('rules'); } catch (e) { state.rules = { error: String(e), rules: [], hosts: [], firewall_off: [] }; }
+  try {
+    state.rules = await invoke('rules');
+    state.rules.profiles_k = state.rules.profiles_k || [];
+  } catch (e) { state.rules = { error: String(e), rules: [], hosts: [], firewall_off: [] }; }
   if (state.snap) renderTop();
   if (state.tab === 'blocked') renderBlocked();
   if (state.tab === 'network') renderNetwork();
 }
 
+// "for how long" choices for a block (minutes; 0 = until removed).
+const DURATIONS = [[0, 'Until I remove it'], [60, '1 hour'], [480, '8 hours'], [1440, '1 day'], [10080, '7 days'], [43200, '30 days']];
+const untilText = t => {
+  const m = Math.max(0, Math.round((t - Date.now()) / 60000));
+  return m < 60 ? `in ${m} min` : m < 1440 ? `in ${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} min` : `in ${Math.round(m / 1440)} day${Math.round(m / 1440) === 1 ? '' : 's'}`;
+};
+
 function renderBlocked() {
   const r = state.rules;
-  if (!r) { $('#blocked').innerHTML = '<div class="empty">Loading…</div>'; return; }
-  const profiles = (r.profiles || []).map(p => `<span>${esc(p.name)}: <b>${p.enabled === 'True' ? 'on' : 'off'}</b></span>`).join('');
-  const user = r.rules.filter(x => !['script', 'tracker', 'analytics'].includes(x.kind));
+  if (!r) { setHtml($('#blocked'), '<div class="empty">Loading…</div>'); return; }
+  const fwProfiles = (r.profiles || []).map(p => `<span>${esc(p.name)}: <b>${p.enabled === 'True' ? 'on' : 'off'}</b></span>`).join('');
+  const user = r.rules.filter(x => !['script', 'tracker', 'analytics', 'web'].includes(x.kind));
   const KIND = { app: 'Program', ip: 'Address', domain: 'Website', port: 'Incoming port' };
   const an = state.analytics || [];
   const anOn = an.filter(i => i.on).length;
+  const profs = r.profiles_k || [];
+  const exp = r.expiry || {};
+  const profOf = id => (profs.find(p => p.rules.includes(id)) || {}).name || '';
+  const only = r.only;
   const anRow = i => `<div class="srow"><div><b>${esc(i.name)}</b>${i.on ? ` <span class="tag ok">blocked${i.t ? ' since ' + fmtDay(i.t) : ''}</span>` : ''}
       <small>${esc(i.what)}</small><small><b class="muted">Side effect:</b> ${esc(i.side)}</small>
       ${i.domains ? `<small class="mono adv">${i.domains.map(esc).join(', ')}</small>` : ''}
       ${(i.errors || []).length ? `<small class="err-text">Not changed: ${i.errors.map(esc).join('; ')}</small>` : ''}</div>
     <label class="check"><input type="checkbox" data-an="${esc(i.id)}" ${i.on ? 'checked' : ''}> ${i.on ? 'Blocked' : 'Allowed'}</label></div>`;
-  $('#blocked').innerHTML = `<div class="blk">
+  const durSel = (id, cls = '') => `<select id="${id}" class="${cls}">${DURATIONS.map(([m, l]) => `<option value="${m}">${l}</option>`).join('')}</select>`;
+  const profSel = (id, cur, attrs = '') => `<select ${id ? `id="${id}"` : ''} ${attrs}><option value="">${id ? 'No profile (always on)' : 'Always on'}</option>${profs.map(p => `<option value="${esc(p.name)}" ${p.name === cur ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>`;
+  const progs = decProgs();
+  setHtml($('#blocked'), `<div class="blk">
     ${r.error ? `<div class="banner bad" style="margin-bottom:14px">${esc(r.error)}</div>` : ''}
     <div class="panel sec">
       <div class="sech">Windows Firewall</div>
       <p class="sd">Kestryl blocks through Windows Firewall rules (group "Kestryl"), so blocks keep working when Kestryl is closed.
         Windows only applies a new rule to new connections, so while it runs Kestryl also closes any connection it sees moving data past a block
         (IPv4 TCP; Windows has no way to close an IPv6 or UDP one, those stop when the program reconnects).</p>
-      <div class="status-line">${profiles}<span>Outgoing by default: <b>${r.cut_off ? 'blocked (cut off)' : 'allowed'}</b></span></div>
+      <div class="status-line">${fwProfiles}<span>Outgoing by default: <b>${r.cut_off ? 'blocked (cut off)' : 'allowed'}</b></span></div>
+    </div>
+    <div class="panel sec" id="blk-prof">
+      <div class="sech">Block profiles</div>
+      <p class="sd">Groups of blocks you switch on together: a "Gaming" profile that blocks updaters and chat apps, a "Public Wi-Fi" profile that blocks file sharing. Blocks in no profile are always on; blocks in a profile only while that profile is on. Put a block in a profile with the Profile menu under Your blocks.</p>
+      <div class="addrow" ${profs.length ? '' : 'hidden'}><div class="seg" id="prof-seg"><button data-prof="" class="${r.profile_k ? '' : 'on'}">None</button>${profs.map(p => `<button data-prof="${esc(p.name)}" class="${p.name === r.profile_k ? 'on' : ''}">${esc(p.name)} <span class="muted">${p.rules.length}</span></button>`).join('')}</div></div>
+      <div class="addrow"><input type="text" id="prof-new" style="width:220px" placeholder="New profile, like Gaming" spellcheck="false" maxlength="30" data-keep><button class="btn" id="prof-add">Add profile</button>
+        ${profs.length ? `<select id="prof-del"><option value="">Remove a profile…</option>${profs.map(p => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('')}</select>` : ''}</div>
+    </div>
+    <div class="panel sec adv" id="blk-only">
+      <div class="sech">Only one program online ${only ? '<span class="tag high">on</span>' : ''}</div>
+      <p class="sd">For a while, only the program you choose can use the network; every other program is cut off, Windows' own included. For a game, a video call or an exam, or to see what breaks. It ends by itself, with End now in the red bar, or when Kestryl quits or crashes: it never outlives Kestryl.</p>
+      ${help('blk-only', [
+        'Kestryl uses the Windows Filtering Platform, the layer Windows Firewall is built on, because firewall rules cannot say "block everything except one program". Nothing is changed in Windows Firewall, and nothing stays behind.',
+        'Still allowed: the PC talking to itself, name lookups (DNS), network setup (DHCP), Windows\' own internet check (so Windows does not report "No internet") and Kestryl. Everything else, also other programs\' open connections (Kestryl closes the IPv4 TCP ones), is cut off.',
+        '<b>Its folder</b> also lets through the other programs next to it and in its subfolders: a game\'s launcher and updater, an app\'s helper processes. One that appears there later gets through from its second try.',
+        'Windows Firewall rules still apply on top: a program you blocked stays blocked even if you choose it here.',
+        'Virtual machines and WSL (Linux on Windows) are not cut off: their traffic does not come from a Windows program.',
+      ])}
+      ${only ? `<div class="srow"><div><b>${esc(only.name)}${only.dirs && only.dirs.length ? ' and its folder' : ''}</b><small class="mono adv">${esc(only.apps[0] || '')}</small><small>Since ${clockShort(only.start)} · ${only.until ? 'ends ' + untilText(only.until) : 'until you end it'}</small></div><button class="btn dangerf" id="only-stop">End now</button></div>` :
+      `<div class="srow"><div><b>Program</b><small>Running programs, or type a path</small></div>
+        <div class="ctl"><select id="only-pick" style="max-width:300px"><option value="">Choose…</option>${progs.map(p => `<option value="${esc(p.exe)}">${esc(friendly(p))}${friendly(p) !== p.name ? ` (${esc(p.name)})` : ''}</option>`).join('')}</select>
+          <input type="text" id="only-path" style="width:220px" placeholder="or C:\\Games\\game.exe" spellcheck="false" data-keep></div></div>
+      <div class="srow"><div><b>For how long</b><small>It ends by itself after this</small></div>
+        <div class="ctl"><select id="only-min"><option value="15">15 minutes</option><option value="60" selected>1 hour</option><option value="240">4 hours</option><option value="0">Until I end it</option></select>
+          <label class="check"><input type="checkbox" id="only-dir"> and its folder</label></div></div>
+      <div class="sfoot"><button class="btn dangerf" id="only-go" ${state.snap && state.snap.elevated ? '' : 'disabled title="Needs administrator rights"'}>Cut off everything else</button></div>`}
     </div>
     <div class="panel sec">
       <div class="sech">Script lockdown</div>
@@ -1149,7 +1304,7 @@ function renderBlocked() {
         (PowerShell, Windows Script Host, mshta, certutil, bitsadmin, rundll32, regsvr32, MSBuild and more) from using the network.
         Your own PowerShell scripts that need the internet will stop working while this is on.</p>
       <div class="srow"><div><b>${r.lockdown ? 'On' : 'Off'}</b><small>${r.lockdown ? 'These programs cannot reach the network.' : 'Script engines and Windows tools can go online.'}
-        <details><summary>${r.hosts.length} programs covered on this PC</summary><ul class="hosts">${r.hosts.map(h => `<li>${esc(h.split('\\').slice(-1)[0])} <span class="muted">${h.includes('SysWOW64') || h.includes('Framework\\') ? '32-bit' : ''}</span></li>`).join('')}</ul></details></small></div>
+        <details data-h="blk-hosts"><summary>${r.hosts.length} programs covered on this PC</summary><ul class="hosts">${r.hosts.map(h => `<li>${esc(h.split('\\').slice(-1)[0])} <span class="muted">${h.includes('SysWOW64') || h.includes('Framework\\') ? '32-bit' : ''}</span></li>`).join('')}</ul></details></small></div>
         <button class="btn ${r.lockdown ? '' : 'primary'}" id="lockdown">${r.lockdown ? 'Turn off' : 'Turn on'}</button></div>
     </div>
     <div class="panel sec" id="blk-an">
@@ -1167,26 +1322,31 @@ function renderBlocked() {
     </div>
     <div class="panel sec">
       <div class="sech">Block something</div>
-      <p class="sd">A website (pastebin.com), an IP address or range (203.0.113.7, 203.0.113.0/24), or a program path (C:\\Tools\\app.exe).</p>
-      <div class="addrow"><input type="text" id="manual" style="width:420px" placeholder="Domain, IP or program path" spellcheck="false"><button class="btn primary" id="manual-go">Block</button></div>
+      <p class="sd">A website (pastebin.com), an IP address or range (203.0.113.7, 203.0.113.0/24), or a program path (C:\\Tools\\app.exe). Ads and trackers are better blocked on the Ad blocking page.</p>
+      <div class="addrow"><input type="text" id="manual" style="width:380px" placeholder="Domain, IP or program path" spellcheck="false" data-keep>
+        ${durSel('manual-min')}${profs.length ? profSel('manual-prof', '') : ''}<button class="btn primary" id="manual-go">Block</button></div>
     </div>
     <div class="panel sec">
-      <div class="sech">Your blocks</div>
-      ${user.length ? `<table class="grid"><thead><tr><th>Type</th><th>Target</th><th>Rule</th><th></th></tr></thead><tbody>
-        ${user.map(x => `<tr><td>${KIND[x.kind] || esc(x.kind)}</td><td class="mono wrap">${esc(x.target)}</td><td class="sub">${esc(x.name)}${x.enabled ? '' : ' (disabled)'}</td>
+      <div class="sech">Your blocks <small class="muted" style="font-weight:400">${user.length ? user.length : ''}</small></div>
+      ${user.length ? `<table class="grid"><thead><tr><th>Type</th><th>Target</th>${profs.length ? '<th>Profile</th>' : ''}<th>Ends</th><th></th></tr></thead><tbody>
+        ${user.map(x => `<tr class="${x.enabled ? '' : 'dim'}"><td>${KIND[x.kind] || esc(x.kind)}</td><td class="mono wrap">${esc(x.target)}<div class="sub adv">${esc(x.name)}${x.enabled ? '' : ' · paused (its profile is off)'}</div></td>
+          ${profs.length ? `<td>${profSel('', profOf(x.id), `data-assign="${esc(x.id)}"`)}</td>` : ''}
+          <td><select data-exp="${esc(x.id)}"><option value="keep" selected>${exp[x.id] ? untilText(exp[x.id]) : 'Never'}</option>${DURATIONS.map(([m, l]) => `<option value="${m}">${m ? 'In ' + l : 'Never (keep it)'}</option>`).join('')}</select></td>
           <td class="r"><button class="btn sm" data-id="${esc(x.id)}">Remove</button></td></tr>`).join('')}</tbody></table>` : '<div class="empty">Nothing blocked yet. Block from an alert, a program, or a connection.</div>'}
     </div>
-  </div>`;
+  </div>`);
   $('#lockdown').onclick = async e => { if (await act('set_lockdown', { on: !r.lockdown }, e.currentTarget)) loadRules(); };
   const go = async () => {
     const v = $('#manual').value.trim();
     if (!v) return;
     const btn = $('#manual-go');
+    const minutes = +$('#manual-min').value || null;
+    const profile = $('#manual-prof') ? $('#manual-prof').value || null : null;
     const isIp = /^[0-9a-f.:]+(\/\d+)?$/i.test(v) && /[.:]/.test(v) && !/[g-z]/i.test(v);
     let ok;
-    if (/\.exe$/i.test(v) && /[\\/]/.test(v)) ok = await act('block_app', { exe: v, pid: null }, btn);
-    else if (isIp) ok = await act('block_ip', { ip: v }, btn);
-    else ok = await act('block_domain', { domain: v }, btn);
+    if (/\.exe$/i.test(v) && /[\\/]/.test(v)) ok = await act('block_app', { exe: v, pid: null, minutes, profile }, btn);
+    else if (isIp) ok = await act('block_ip', { ip: v, minutes, profile }, btn);
+    else ok = await act('block_domain', { domain: v, minutes, profile }, btn);
     if (ok) { $('#manual').value = ''; loadRules(); }
   };
   $('#manual-go').onclick = go;
@@ -1200,6 +1360,34 @@ function renderBlocked() {
     await act('set_analytics', { id: c.dataset.an, on });
     loadAnalytics();
   }));
+  // Profiles
+  $$('#prof-seg [data-prof]').forEach(b => (b.onclick = async () => { if (b.classList.contains('on')) return; if (await act('profile_set', { name: b.dataset.prof }, b)) loadRules(); }));
+  const addProf = async () => { const n = $('#prof-new').value.trim(); if (n && (await act('profile_add', { name: n }, $('#prof-add')))) { $('#prof-new').value = ''; loadRules(); } };
+  $('#prof-add').onclick = addProf;
+  $('#prof-new').onkeydown = e => { if (e.key === 'Enter') addProf(); };
+  if ($('#prof-del')) $('#prof-del').onchange = async e => {
+    const n = e.target.value;
+    if (!n) return;
+    if (await ask(`Remove the profile ${n}?`, 'Its blocks stay, and apply all the time again.', 'Remove')) await act('profile_remove', { name: n });
+    loadRules();
+  };
+  $$('#blocked [data-assign]').forEach(c => (c.onchange = async () => { await act('profile_assign', { id: c.dataset.assign, profile: c.value }); loadRules(); }));
+  $$('#blocked [data-exp]').forEach(c => (c.onchange = async () => {
+    if (c.value === 'keep') return;
+    await act('rule_expiry', { id: c.dataset.exp, minutes: +c.value || null });
+    loadRules();
+  }));
+  // Only one program online
+  if ($('#only-stop')) $('#only-stop').onclick = async e => { if (await act('only_stop', {}, e.currentTarget)) { tick(); loadRules(); } };
+  if ($('#only-go')) $('#only-go').onclick = async e => {
+    const exe = ($('#only-path').value.trim() || $('#only-pick').value).replace(/^"|"$/g, '');
+    if (!exe) return flash('Choose a program first.', true);
+    const name = exe.split('\\').pop();
+    const minutes = +$('#only-min').value;
+    const folder = $('#only-dir').checked;
+    if (!(await ask(`Only ${name} online?`, `Every other program, Windows' own included, is cut off from the network${minutes ? ` for ${minutes >= 60 ? minutes / 60 + ' hour' + (minutes > 60 ? 's' : '') : minutes + ' minutes'}` : ' until you end it'}. Their open connections are closed. It ends by itself, with End now in the red bar, or when Kestryl quits.`, 'Cut off the rest'))) return;
+    if (await act('only_start', { exe, minutes, folder }, e.currentTarget)) { $('#only-path').value = ''; tick(); loadRules(); }
+  };
 }
 
 async function loadAnalytics() {
@@ -1212,11 +1400,13 @@ async function loadAnalytics() {
 async function loadSettings() {
   state.settings = await invoke('settings');
   state.update = await invoke('update_state').catch(() => state.update);
+  state.ask = await invoke('ask_state').catch(() => state.ask);
+  state.web = await invoke('web_state').catch(() => state.web);
   if (state.tab === 'settings') renderSettings();
 }
 
-const SNAV = [['set-alerts', 'Alerts'], ['set-protect', 'Protection'], ['set-intel', 'Threat lists'], ['set-safe', 'Known-safe services'], ['set-geo', 'Country data'], ['set-theme', 'Theme'], ['set-tdest', 'Trusted IPs and domains'],
-  ['set-trust', 'Trusted programs'], ['set-mute', 'Muted alert types'], ['set-update', 'Updates'], ['set-support', 'Support Kestryl'], ['set-see', 'What Kestryl can see'], ['set-diag', 'Diagnostics', 1]];
+const SNAV = [['set-alerts', 'Alerts'], ['set-protect', 'Protection'], ['set-ask', 'Ask before connecting'], ['set-intel', 'Threat lists'], ['set-safe', 'Known-safe services'], ['set-geo', 'Country data'], ['set-theme', 'Theme'], ['set-tdest', 'Trusted IPs and domains'],
+  ['set-trust', 'Trusted programs'], ['set-mute', 'Muted alert types'], ['set-web', 'Dashboard in a browser'], ['set-update', 'Updates'], ['set-support', 'Support Kestryl'], ['set-see', 'What Kestryl can see'], ['set-diag', 'Diagnostics', 1]];
 
 // Settings → Updates and the update alert: download, check the signature, install, restart.
 async function updateInstall(btn) {
@@ -1252,14 +1442,14 @@ function renderSettings() {
   const s = state.settings;
   if (!s) return;
   const st = s.stats;
-  const openHelp = $$('#settings details.help[open]').map(d => d.dataset.h);
   const scroller = $('#settings');
-  const top = scroller.scrollTop;
   const H = 'What this does';
   const lists = s.intel || [];
   const geo = s.geo || {};
   const fileState = !s.file_watch ? 'Off' : s.health && s.health.files ? 'Running' : s.health && s.health.files_error ? 'Error: ' + esc(s.health.files_error) : s.mode === 'full' ? 'Starting' : 'Starts with full monitoring';
-  scroller.innerHTML = `<div class="sgrid">
+  const ak = state.ask || { on: false, allowed: [], pending: [] };
+  const wb = state.web || { on: false, port: 8787, lan: false, links: { local: '', lan: [] } };
+  setHtml(scroller, `<div class="sgrid">
   <div class="snav">${SNAV.map(([id, l, adv], i) => `<a data-sec="${id}" class="${i === 0 ? 'on' : ''} ${adv ? 'adv' : ''}">${l}</a>`).join('')}</div>
   <div>
     <div class="panel sec" id="set-alerts">
@@ -1299,6 +1489,27 @@ function renderSettings() {
         <button class="btn" id="s-auto">${state.autostart == null ? 'Checking…' : state.autostart ? 'Turn off' : 'Turn on'}</button></div>
     </div>
 
+    <div class="panel sec" id="set-ask">
+      <div class="sech">Ask before connecting ${ak.on ? '<span class="tag ok">on</span>' : ''}</div>
+      <p class="sd">When this is on, a program Kestryl has not seen online before is held back, and a pop-up asks you whether it may go online. Programs Kestryl has already seen, and Windows' own programs, keep working as before.</p>
+      ${help('s-ask', [
+        'Turning it on allows every program Kestryl has seen going online so far, and every program running now. Only programs new after that are asked about.',
+        '<b>Allow</b> adds the program to the list below. <b>Block</b> makes a Windows Firewall rule (on the Blocking tab), so it stays offline even when Kestryl is closed.',
+        'Programs held back are held while Kestryl runs. When Kestryl is closed, programs connect as Windows Firewall allows; asking resumes when Kestryl starts again. Kestryl can never leave the PC offline.',
+        'An update that moves a program to a new folder (some apps put the version number in the path) is asked about once more.',
+        'Kestryl uses the Windows Filtering Platform, the layer Windows Firewall is built on; nothing is changed in Windows Firewall itself. Needs administrator.',
+      ], H)}
+      <div class="srow"><div><b>Hold back new programs</b><small>${ak.on ? `${ak.allowed.length} programs allowed${ak.pending.length ? ` · ${ak.pending.length} waiting for you` : ''}` : 'Off: programs connect without asking'}${ak.elevated === false ? ' · needs administrator' : ''}</small></div>
+        <label class="check"><input type="checkbox" id="s-ask" ${ak.on ? 'checked' : ''}></label></div>
+      ${ak.pending.length ? `<table class="grid"><thead><tr><th>Waiting to go online</th><th>Tried to reach</th><th>Last try</th><th></th></tr></thead><tbody>${ak.pending.map(r => `<tr>
+          <td><span class="pname">${esc(r.name)}</span><div class="sub mono wrap">${esc(r.exe)}</div></td><td class="num wrap">${esc(r.dest)}${r.port ? ':' + r.port : ''}${r.n > 1 ? ` <span class="sub">×${r.n}</span>` : ''}</td><td class="muted num">${ago(r.last)}</td>
+          <td class="r"><button class="btn sm primary" data-ask-allow="${esc(r.exe)}">Allow</button><button class="btn sm" data-ask-block="${esc(r.exe)}">Block</button></td></tr>`).join('')}</tbody></table>` : ''}
+      ${ak.on && ak.allowed.length ? `<details class="help" data-h="s-ask-list" style="margin:0 18px 12px"><summary>${ak.allowed.length} allowed programs</summary>
+        <div class="addrow" style="padding:8px 0"><input type="search" id="ask-q" placeholder="Filter" spellcheck="false" data-keep></div>
+        <div class="box" data-keep-scroll><table class="grid"><tbody>${ak.allowed.map(a => `<tr data-ask-row="${esc(a.exe)}"><td><span class="pname">${esc(a.name)}</span><div class="sub mono wrap">${esc(a.exe)}</div></td><td>${a.exists ? '' : '<span class="tag">file gone</span>'}</td>
+          <td class="r"><button class="btn sm" data-ask-remove="${esc(a.exe)}" title="Ask again next time it goes online">Remove</button></td></tr>`).join('')}</tbody></table></div></details>` : ''}
+    </div>
+
     <div class="panel sec" id="set-intel">
       <div class="sech">Threat lists</div>
       <p class="sd">Every connection and name lookup is checked against public lists of known malware servers. They are downloaded every 12 hours straight from their publishers; nothing about this PC is sent.${s.intel_demo ? ' Simulation: made-up lists.' : ''}</p>
@@ -1309,7 +1520,7 @@ function renderSettings() {
         'Kestryl also asks Microsoft Defender to scan unsigned programs and programs in temp or download folders when they first show up. That scan only reports; Kestryl never deletes files.',
       ], H)}
       ${lists.length ? `<table class="grid"><thead><tr><th>List</th><th class="r">Entries</th><th>Updated</th><th></th></tr></thead><tbody>${lists.map(l => `<tr><td class="wrap">${esc(l.name)}<div class="sub">${esc(l.desc)}</div></td><td class="r">${l.n.toLocaleString()}</td><td class="muted">${l.t ? ago(l.t) : 'never'}</td><td class="sub wrap">${esc(l.err)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">Loading the lists…</div>'}
-      <div class="srow"><div><b>abuse.ch Auth-Key</b><small>${s.abuse_key_set ? 'Set: ThreatFox is checked too.' : 'Optional, free. Adds ThreatFox.'}</small></div>
+      <div class="srow"><div><b>abuse.ch Auth-Key</b><small>${s.abuse_key_set ? 'Set: ThreatFox is checked too.' : 'A free API key. Recommended: it adds ThreatFox, the largest list of password-stealer and remote-control servers, and malware file fingerprints.'} <button class="link" id="s-key-get">Get a free key</button></small></div>
         <div class="ctl"><input type="password" id="s-key" style="width:240px" placeholder="${s.abuse_key_set ? '••••••••••••' : 'Paste key'}" spellcheck="false" autocomplete="off">
           <button class="btn" id="s-key-save">Save</button>${s.abuse_key_set ? '<button class="btn" id="s-key-del">Remove</button>' : ''}</div></div>
       <div class="sfoot"><button class="btn" id="s-intel-go">Update lists now</button></div>
@@ -1387,6 +1598,26 @@ function renderSettings() {
       ${s.muted.length ? `<table class="grid"><tbody>${s.muted.map(m => `<tr><td>${esc(RULES[m] || m)}</td><td class="r"><button class="btn sm" data-mute="${esc(m)}">Un-mute</button></td></tr>`).join('')}</tbody></table>` : '<div class="empty">None.</div>'}
     </div>
 
+    <div class="panel sec" id="set-web">
+      <div class="sech">Dashboard in a browser ${wb.running ? '<span class="tag ok">on</span>' : ''}</div>
+      <p class="sd">A read-only page with what Kestryl sees: traffic, programs online, alerts, data use and devices. Open it in a browser on this PC, or on your phone or another computer on the same network. Nothing can be changed or blocked from it.</p>
+      ${help('s-web', [
+        '<b>Read only</b>: the page can only look. Blocking, settings and HTTPS decryption stay in this window.',
+        '<b>A secret link</b>: the page only opens with the key in its link. Give the link only to devices you own; <b>New link</b> makes the old ones stop working.',
+        '<b>Other devices</b>: Kestryl adds a Windows Firewall rule that lets devices on your local network (not the internet) reach this port, on networks Windows calls Private. On a Public network (a café, a hotel) only this PC can open it.',
+        'The page is plain http on your own network, like a router\'s settings page: someone on the same network who can watch the traffic could read it. Use it on networks you trust.',
+      ], H)}
+      <div class="srow"><div><b>Dashboard</b><small>${wb.running ? `Running on port ${wb.running}` : 'Off'}${wb.err ? ` · <span class="err-text">${esc(wb.err)}</span>` : ''}</small></div>
+        <label class="check"><input type="checkbox" id="s-web" ${wb.on ? 'checked' : ''}></label></div>
+      <div class="srow"><div><b>Port</b><small>1024–65535. Change it if another program uses ${wb.port}.</small></div>
+        <div class="ctl"><input type="number" id="s-web-port" min="1024" max="65535" value="${wb.port}" style="width:110px"></div></div>
+      <div class="srow"><div><b>Other devices on my network</b><small>Phones, tablets and other computers on the same Wi-Fi or cable network may open it${wb.elevated === false ? ' (needs administrator)' : ''}</small></div>
+        <label class="check"><input type="checkbox" id="s-web-lan" ${wb.lan ? 'checked' : ''}></label></div>
+      ${wb.running ? `<div class="addrow"><button class="btn primary" id="s-web-open">Open dashboard</button><button class="btn" id="s-web-copy" data-v="${esc(wb.links.local)}">Copy link</button><button class="btn" id="s-web-key">New link</button></div>
+        ${wb.lan && wb.links.lan.length ? `<p class="note">On another device on this network, open: ${wb.links.lan.map(u => `<span class="mono">${esc(u)}</span> <button class="link" data-copy="${esc(u)}">copy</button>`).join(' · ')}</p>` : ''}` : ''}
+      <div class="sfoot"><button class="btn" id="s-web-save">Save</button></div>
+    </div>
+
     <div class="panel sec" id="set-update">
       <div class="sech">Updates</div>
       ${(() => {
@@ -1415,6 +1646,8 @@ function renderSettings() {
       <div class="sech">Support Kestryl</div>
       <div class="srow"><div><b>Buy me a coffee on Ko-fi</b><small>Kestryl is free and open source, with no ads and no account. A tip helps keep it going.</small></div>
         <button class="kofi" id="s-kofi" title="Opens ko-fi.com in your browser"><img src="kofi.png" alt="Buy Me a Coffee at ko-fi.com"></button></div>
+      <div class="srow"><div><b>Found a problem?</b><small>Report a bug, a false alarm or an idea on Kestryl's GitHub page (github.com/HacanAle/Kestryl). Please leave out personal details.</small></div>
+        <button class="btn" id="s-issue">Report an issue</button></div>
     </div>
 
     <div class="panel sec" id="set-see">
@@ -1443,14 +1676,17 @@ function renderSettings() {
         '<b>Data folder</b> (click to open): config.json holds settings, trusted lists, muted types and the security-check baseline; alerts.json the alert history; history\\ one file per day; intel\\ the downloaded threat lists; kestryl.log errors only.',
       ], H)}
     </div>
-  </div></div>`;
-  scroller.scrollTop = top;
-  openHelp.forEach(h => { const d = $(`#settings details[data-h="${h}"]`); if (d) d.open = true; });
+  </div></div>`);
   $$('#settings .snav a').forEach(a => (a.onclick = () => { const el = $('#' + a.dataset.sec); if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' }); }));
   // The side menu follows the section at the top of the page.
   scroller.onscroll = () => {
     const y = scroller.getBoundingClientRect().top + 40;
-    const cur = SNAV.map(([id]) => $('#' + id)).filter(el => el && el.offsetParent && el.getBoundingClientRect().top <= y).pop();
+    const shown = SNAV.map(([id]) => $('#' + id)).filter(el => el && el.offsetParent);
+    // At the very bottom the last sections can't reach the top: mark the last one fully in view.
+    const atEnd = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
+    const bottom = scroller.getBoundingClientRect().bottom;
+    const cur = atEnd ? shown.filter(el => el.getBoundingClientRect().top >= y - 40 && el.getBoundingClientRect().top < bottom).pop() || shown.pop()
+      : shown.filter(el => el.getBoundingClientRect().top <= y).pop();
     const id = cur ? cur.id : SNAV[0][0];
     $$('#settings .snav a').forEach(x => x.classList.toggle('on', x.dataset.sec === id));
   };
@@ -1488,6 +1724,39 @@ function renderSettings() {
   };
   if ($('#s-upd-go')) $('#s-upd-go').onclick = e => updateInstall(e.currentTarget);
   $('#s-kofi').onclick = () => invoke('open_support').catch(err => flash(String(err), true));
+  $('#s-issue').onclick = () => invoke('open_link', { which: 'issues' }).catch(err => flash(String(err), true));
+  $('#s-key-get').onclick = () => invoke('open_link', { which: 'abuse' }).catch(err => flash(String(err), true));
+  // Ask before connecting
+  $('#s-ask').onchange = async e => {
+    const on = e.target.checked;
+    if (on && !(await ask('Ask before connecting?', 'Programs Kestryl has already seen, and Windows’ own programs, stay allowed. Any other program is held back until you allow it in its pop-up. This works while Kestryl runs.', 'Turn on'))) { e.target.checked = false; return; }
+    await act('ask_set', { on }, e.target);
+    loadSettings();
+  };
+  $$('#settings [data-ask-allow], #settings [data-ask-block]').forEach(b => (b.onclick = async () => {
+    const exe = b.dataset.askAllow || b.dataset.askBlock;
+    if (await act('ask_answer', { exe, allow: !!b.dataset.askAllow }, b)) { loadSettings(); loadRules(); }
+  }));
+  $$('#settings [data-ask-remove]').forEach(b => (b.onclick = async () => { if (await act('ask_remove', { exe: b.dataset.askRemove }, b)) loadSettings(); }));
+  if ($('#ask-q')) {
+    const f = () => { const q = $('#ask-q').value.trim().toLowerCase(); $$('#settings [data-ask-row]').forEach(r => (r.hidden = !!q && !r.dataset.askRow.toLowerCase().includes(q))); };
+    $('#ask-q').oninput = f;
+    f();
+  }
+  // Dashboard in a browser
+  const webSave = async btn => {
+    const port = +$('#s-web-port').value || 8787;
+    await act('web_set', { on: $('#s-web').checked, port, lan: $('#s-web-lan').checked }, btn);
+    loadSettings();
+  };
+  $('#s-web-save').onclick = e => webSave(e.currentTarget);
+  $('#s-web').onchange = e => webSave(e.target);
+  $('#s-web-lan').onchange = e => webSave(e.target);
+  if ($('#s-web-open')) $('#s-web-open').onclick = () => invoke('web_open').catch(err => flash(String(err), true));
+  if ($('#s-web-key')) $('#s-web-key').onclick = async e => { if (await ask('Make a new link?', 'Links you gave out before stop working; devices that had the page open need the new link.', 'New link')) { await act('web_new_key', {}, e.currentTarget); loadSettings(); } };
+  const copy = v => navigator.clipboard.writeText(v).then(() => flash('Link copied. It contains the secret key: give it only to your own devices.'), () => flash('Could not copy.', true));
+  if ($('#s-web-copy')) $('#s-web-copy').onclick = e => copy(e.currentTarget.dataset.v);
+  $$('#settings [data-copy]').forEach(b => (b.onclick = () => copy(b.dataset.copy)));
   if ($('#s-upd-page')) $('#s-upd-page').onclick = () => invoke('update_open_page').catch(err => flash(String(err), true));
   $('#s-geo-go').onclick = e => act('geo_refresh', {}, e.currentTarget).then(() => setTimeout(loadSettings, 15000));
   $('#s-home').onchange = e => act('set_home', { country: e.target.value }).then(loadSettings);
@@ -1947,25 +2216,36 @@ function statusChecks(s) {
   // Review of every program ever seen online
   {
     const rv = s.review || [];
-    const todo = x => !x.trusted && !x.blocked && x.exists; // still to look at
+    const todo = x => !x.trusted && !x.blocked && !x.seen && x.exists; // still to look at
     const hi = rv.filter(x => x.risk === 'high' && todo(x));
     const md = rv.filter(x => x.risk === 'med' && todo(x));
     const nb = rv.filter(x => x.blocked).length;
-    const text = `Kestryl has seen ${plural(s.known_total, 'program')} use the internet. ${rv.length} live outside Windows and Program Files${hi.length ? `; ${hi.length} of them in temp or download folders or with a broken signature` : ''}${md.length ? `; ${md.length} unsigned` : ''}${nb ? `; ${nb} blocked by you` : ''}. Programs that were already there when Kestryl was installed never count as new, so look through this list once. Block or trust a program to take it off the list.`;
+    const nseen = rv.filter(x => x.seen).length;
+    const text = `Kestryl has seen ${plural(s.known_total, 'program')} use the internet. ` +
+      [`${rv.length} live outside Windows and Program Files`, hi.length && `${hi.length} of them in temp or download folders or with a broken signature`,
+        md.length && `${md.length} unsigned`, nb && `${nb} blocked by you`, nseen && `${nseen} marked as seen`].filter(Boolean).join('; ') + '. ' +
+      'Programs that were already there when Kestryl was installed never count as new, so look through this list once: <b>Trust</b> a program you use (no alerts), <b>Seen</b> when you know it but want alerts to stay on, or <b>Block</b> it. A program that changes (an update, a replaced file) comes back here.';
     const rrow = x => irow({
       cls: (todo(x) ? x.risk : '') + (x.exists ? '' : ' dim'),
       name: esc(x.exe.split('\\').pop()),
-      tags: x.blocked ? '<span class="tag ok">blocked</span>' : x.trusted ? '<span class="tag ok">trusted</span>' : RISK[x.risk] || '',
-      meta: [x.sig === 'signed' ? (x.signer ? 'signed by ' + esc(x.signer) : 'signed') : esc({ pending: 'checking signature…', unknown: 'signature not checked yet', unsigned: 'unsigned', invalid: 'broken signature', untrusted: 'untrusted signer' }[x.sig] || x.sig),
+      tags: x.blocked ? '<span class="tag ok">blocked</span>' : x.trusted ? '<span class="tag ok">trusted</span>' : x.seen ? '<span class="tag">seen</span>' : (RISK[x.risk] || '') + (x.seen_changed ? ' <span class="tag med hint" data-pop="You marked this program as seen, but its file has changed since (an update or a replaced file).">changed since seen</span>' : ''),
+      meta: [x.sig === 'signed' ? (x.signer ? `signed by ${esc(x.signer)}` : 'signed') : esc({ pending: 'checking signature…', unknown: 'signature not checked yet', unsigned: 'unsigned', invalid: 'broken signature', untrusted: 'untrusted signer' }[x.sig] || x.sig),
         esc(CLASS[x.class] || x.class), esc(originShort(x.from)), x.exists ? '' : 'file no longer there'].filter(Boolean).join(' · '),
       path: x.exe,
       why: x.from && x.from.kind === 'download' && todo(x) ? esc(oddSource(x.from.site)) : '',
       acts: x.exists ? `<button class="btn sm" data-sa="show" data-v="${esc(x.exe)}">Show file</button>` +
-        (x.blocked ? `<button class="btn sm" data-sa="unblock" data-v="${esc(x.blocked)}">Unblock</button>` : `<button class="btn sm" data-sa="block" data-v="${esc(x.exe)}">Block</button>`) : '',
+        (x.blocked ? `<button class="btn sm" data-sa="unblock" data-v="${esc(x.blocked)}">Unblock</button>` :
+          (x.trusted ? '' : `<button class="btn sm" data-sa="trust" data-v="${esc(x.exe)}">Trust</button>`) +
+          (x.trusted ? '' : x.seen ? `<button class="btn sm" data-sa="unseen" data-v="${esc(x.exe)}">Not seen</button>` : `<button class="btn sm" data-sa="seen" data-v="${esc(x.exe)}">Seen</button>`) +
+          `<button class="btn sm" data-sa="block" data-v="${esc(x.exe)}">Block</button>`) : '',
     });
     const flagged = rv.filter(x => x.risk !== 'ok' && todo(x));
-    add('review', hi.length ? 'warn' : md.length ? 'warn' : 'ok', 'Programs to review once', hi.length || md.length ? `${hi.length + md.length} to check` : 'Fine', text,
-      { more: ilist('review-ok', flagged.slice(0, 100).map(rrow), rv.filter(x => !flagged.includes(x)).slice(0, 300).map(rrow), 'programs') });
+    const left = flagged.filter(x => x.exists).map(x => x.exe);
+    // Orange only for programs worth checking (temp/download folder, broken signature);
+    // unsigned programs alone are a note.
+    add('review', hi.length ? 'warn' : md.length ? 'info' : 'ok', 'Programs to review once', hi.length || md.length ? `${hi.length + md.length} to check` : 'Fine', text,
+      { acts: left.length > 1 ? `<button class="btn sm" data-sa="seen-all" data-v="${esc(JSON.stringify(left))}">Mark all ${left.length} as seen</button>` : '',
+        more: ilist('review-ok', flagged.slice(0, 100).map(rrow), rv.filter(x => !flagged.includes(x)).slice(0, 300).map(rrow), 'programs') });
   }
   return C;
 }
@@ -2054,7 +2334,7 @@ function renderStatus() {
     : ['ok', 'All clear', 'Everything Kestryl checks looks normal right now.'];
   const first = t => t.replace(/<[^>]+>/g, '').split('. ')[0].replace(/\.+$/, '');
   const att = [...bad, ...warn].slice(0, 4).map(c => `<div class="att"><span class="chip ${c.level === 'bad' ? 'bad' : 'warn'}">${c.level === 'bad' ? 'Act now' : 'Check'}</span>
-      <div><b>${esc(c.title)}: ${esc(c.st)}</b><small>${esc(first(c.text))}</small></div>
+      <div data-pop="${esc(`${c.title}: ${c.st}\n${first(c.text)}.`)}"><b>${esc(c.title)}: ${esc(c.st)}</b><small>${esc(first(c.text))}</small></div>
       <button class="btn ${c.level === 'bad' ? 'primary' : ''}" data-sa="go" data-v="${c.key}">Review</button></div>`).join('') +
     (n > 4 ? `<div class="att calm"><span></span><div><small>and ${n - 4} more below</small></div></div>` : '') ||
     `<div class="att calm"><span class="chip ok">OK</span><div><b>Nothing needs you right now</b><small>${C.length} checks: traffic, known malware servers, passwords and files, camera, remote access, antivirus, firewall, startup programs and Windows settings.</small></div></div>`;
@@ -2100,6 +2380,13 @@ async function statusClick(e) {
   if (d.sa === 'alert') openAlert(+d.id);
   if (d.sa === 'show') reveal(d.v);
   if (d.sa === 'block' && (await blockApp(d.v, null, d.v.split('\\').pop(), b))) loadStatus(true);
+  if (d.sa === 'trust' && (await act('trust', { exeKey: d.v.toLowerCase(), on: true }, b))) loadStatus(true);
+  if ((d.sa === 'seen' || d.sa === 'unseen') && (await act('review_seen', { keys: [d.v], on: d.sa === 'seen' }, b))) loadStatus(true);
+  if (d.sa === 'seen-all') {
+    const keys = JSON.parse(d.v);
+    if (!(await ask(`Mark all ${keys.length} programs as seen?`, 'They leave the "to check" count. Alerts about them stay on, and a program whose file changes later comes back to the list.', 'Mark as seen'))) return;
+    if (await act('review_seen', { keys, on: true }, b)) loadStatus(true);
+  }
   if (d.sa === 'unblock' && (await act('unblock', { id: d.v }, b))) { loadRules(); loadStatus(true); }
   if (d.sa === 'elevate') act('restart_admin', {}, b);
   if (d.sa === 'ack' && (await act('ack_startup', { key: d.v, on: !!d.on }, b))) loadStatus(true);
@@ -2136,7 +2423,7 @@ function renderHistory() {
   const h = state.hist;
   const days = state.histDays || [];
   const chips = days.map(d => `<button class="${d.day === state.histDay ? 'on' : ''}" data-day="${d.day}"><b>${dayLabel(d.day)}</b><small>${fmtB(d.out)} sent</small></button>`).join('');
-  const head = `<h2>History</h2><p class="lead">What every program sent and received, per day, kept for 30 days. Saved every minute, so it survives restarts.</p>
+  const head = `<p class="lead">What every program sent and received, per day, kept for 30 days. Saved every minute, so it survives restarts.</p>
     ${help('hist', [
       '<b>Sent</b> is data that left this PC: uploads, messages, backups, and what other devices took from it. <b>Received</b> is downloads, video, updates.',
       'The two charts show each hour of the day. Grey hours are midnight to 6 am, when most people are away: big uploads then are worth a look unless it was a backup or update.',
@@ -2243,6 +2530,14 @@ function placeRow(x, kind, max, home) {
     <div class="ps">${esc(x.sites.slice(0, 3).join(', '))}${x.n_sites > 3 ? ` +${x.n_sites - 3}` : ''} · ${plural(x.n_progs, 'program')}</div>${det}</div>`;
 }
 
+// Places lists: most data first by default; also received, programs, sites or name.
+const PLACE_SORT = {
+  out: ['Most sent', () => (a, b) => b.out - a.out],
+  in: ['Most received', () => (a, b) => b.in - a.in],
+  progs: ['Most programs', () => (a, b) => b.n_progs - a.n_progs || b.out - a.out],
+  sites: ['Most sites', () => (a, b) => b.n_sites - a.n_sites || b.out - a.out],
+  name: ['Name A–Z', nm => (a, b) => nm(a).localeCompare(nm(b), undefined, { sensitivity: 'base' })],
+};
 function renderPlaces() {
   const m = state.places;
   const s = state.settings || {};
@@ -2250,8 +2545,7 @@ function renderPlaces() {
   const home = (m && m.home) || s.home || '';
   const cur = m ? m.day : state.placesDay;
   const chips = (state.histDays || []).map(d => `<button class="${d.day === cur ? 'on' : ''}" data-day="${d.day}"><b>${dayLabel(d.day)}</b><small>${fmtB(d.out)} sent</small></button>`).join('');
-  let html = `<h2>Where your data went</h2>
-    <p class="lead">Every address your programs sent data to, placed by country and by the company that runs the server. Worked out on this PC from a free database: nothing is looked up online.</p>
+  let html = `    <p class="lead">Every address your programs sent data to, placed by country and by the company that runs the server. Worked out on this PC from a free database: nothing is looked up online.</p>
     ${help('places', [
       'The map shows where the <b>servers</b> are, not where the company is from. Big services have servers everywhere and you usually reach one nearby, so seeing other countries is normal.',
       '<b>Hosting companies</b> (Amazon, Cloudflare, Akamai, Microsoft Azure…) run servers for thousands of other sites. Their name says whose computer it is; the site names under them tell you who it really was.',
@@ -2265,15 +2559,47 @@ function renderPlaces() {
   const nC = cs.filter(c => c.key !== '??').length, nO = os.filter(o => o.key !== 'Unknown').length;
   const maxC = Math.max(1, ...cs.map(c => c.out)), maxO = Math.max(1, ...os.map(o => o.out));
   const sel = state.placesSel && state.placesSel.startsWith('c:') ? state.placesSel.slice(2) : '';
+  // Each list: a filter box (name, site, program or the other list's names) and its own scroll.
+  const q = state.placesQ || (state.placesQ = { c: '', o: '' });
+  const hit = (x, kind, qq) => {
+    if (!qq) return true;
+    const name = kind === 'c' ? `${ccName(x.key)} ${x.key}` : x.key;
+    return [name, ...x.sites, ...x.progs.map(p => p.name), ...x.with.map(k => kind === 'o' ? ccName(k) : k)].some(t => String(t).toLowerCase().includes(qq));
+  };
+  const list = (rows, kind, max, title) => {
+    const qq = q[kind].trim().toLowerCase();
+    const sk = (state.placesSort || {})[kind] || 'out';
+    const nm = x => (kind === 'c' ? ccName(x.key) : x.key);
+    const shown = rows.filter(x => hit(x, kind, qq)).sort(PLACE_SORT[sk][1](nm));
+    const body = shown.map(x => placeRow(x, kind, max, home)).join('')
+      || `<div class="empty">${rows.length ? `Nothing matches "${esc(q[kind])}".` : 'Nothing sent to the internet this day.'}</div>`;
+    return `<div class="panel plist">
+        <div class="plhead"><div class="sech">${title}${qq ? ` <span class="muted">${shown.length} of ${rows.length}</span>` : ''}</div>
+          <label class="sortsel" title="Sort this list"><select id="places-s${kind}">${Object.entries(PLACE_SORT).map(([k, [l]]) => `<option value="${k}" ${sk === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label class="search"><i class="ic">&#xE721;</i><input id="places-q${kind}" type="search" placeholder="Filter ${title.toLowerCase()}" title="A name, site or program" spellcheck="false" value="${esc(q[kind])}"></label></div>
+        <div class="plbody" id="places-l${kind}">${body}</div></div>`;
+  };
   html += `<p class="lead" style="margin-top:6px">${fmtB(m.out)} sent to ${plural(nC, 'country', 'countries')} and ${plural(nO, 'company', 'companies')}${home ? `. Your country: ${esc(ccName(home))}` : ''}.</p>
     <div class="panel map">${mapSvg(cs, home, sel)}
       <div class="legend"><span><i style="background:var(--accent);opacity:.3"></i>a little</span><span><i style="background:var(--accent)"></i>the most</span>${home ? '<span><i class="lg-home"></i>your country</span>' : ''}<div class="grow"></div><span class="muted">${esc(g.attribution || '')}</span></div></div>
-    <div class="pgrid">
-      <div class="panel plist"><div class="sech">Countries</div>${cs.map(c => placeRow(c, 'c', maxC, home)).join('') || '<div class="empty">Nothing sent to the internet this day.</div>'}</div>
-      <div class="panel plist"><div class="sech">Companies</div>${os.map(o => placeRow(o, 'o', maxO, home)).join('') || '<div class="empty">Nothing sent to the internet this day.</div>'}</div>
-    </div>`;
+    <div class="pgrid">${list(cs, 'c', maxC, 'Countries')}${list(os, 'o', maxO, 'Companies')}</div>`;
   keepOpen($('#places'), html);
 }
+
+$('#places').onchange = e => {
+  const m = /^places-s([co])$/.exec(e.target.id || '');
+  if (!m) return;
+  (state.placesSort || (state.placesSort = {}))[m[1]] = e.target.value;
+  renderPlaces();
+};
+$('#places').oninput = e => {
+  const m = /^places-q([co])$/.exec(e.target.id || '');
+  if (!m) return;
+  (state.placesQ || (state.placesQ = { c: '', o: '' }))[m[1]] = e.target.value;
+  renderPlaces();
+  const l = $(`#places-l${m[1]}`);
+  if (l) l.scrollTop = 0;
+};
 
 $('#places').onclick = e => {
   const d = e.target.closest('button[data-day]');
@@ -2288,6 +2614,278 @@ $('#places').onclick = e => {
   renderPlaces();
   if (cc) { const r = $(`#places [data-pk="${CSS.escape(key)}"]`); if (r) r.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
 };
+
+
+// ---------------------------------------------------------------- data use
+
+async function loadUsage(start) {
+  if (start !== undefined) { state.usageStart = start; state.usageEdit = null; }
+  try { state.usage = await invoke('usage_view', { start: state.usageStart || null }); state.usageErr = ''; } catch (e) { state.usageErr = String(e); }
+  if (state.tab === 'data') renderUsage();
+}
+const periodLabel = p => {
+  const a = new Date(p.start + 'T00:00:00'), b = new Date(new Date(p.end + 'T00:00:00') - 86400000);
+  return a.getDate() === 1 && b.getMonth() === a.getMonth() ? a.toLocaleDateString([], { month: 'long', year: 'numeric' })
+    : `${a.toLocaleDateString([], { day: 'numeric', month: 'short' })} – ${b.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })}`;
+};
+const sizeIn = (bytes, unit) => +(bytes / (unit === 'GB' ? 1073741824 : 1048576)).toFixed(2);
+const pctBar = (used, lim) => {
+  const p = lim ? used / lim * 100 : 0;
+  return `<div class="lbar ${p >= 100 ? 'bad' : p >= 80 ? 'warn' : ''}"><i style="width:${Math.min(100, Math.max(1, p)).toFixed(1)}%"></i></div>`;
+};
+
+function renderUsage() {
+  const u = state.usage;
+  const head = `    <p class="lead">How much each program sent and received over the internet, per month or per billing period of your data plan. Set a limit to be warned at 80 % and at 100 %, or to block a program until the next period starts.</p>
+    ${help('usage', [
+      'Counts <b>internet</b> traffic in both directions, every byte, also to trusted destinations whose traffic is hidden elsewhere. Traffic inside your own network (file sharing, printers, a NAS) is left out, as your provider does not count it either.',
+      'Numbers are what Windows reports per program, so they can differ a little from your provider\'s count (protocol overhead, VPNs counted twice, other devices on the same plan).',
+      'A period that started before this version of Kestryl was installed is filled in from the daily history (kept for 30 days); traffic to hidden trusted destinations before that day is missing there.',
+      '<b>Limits</b>: one per program, and one for all programs together. At 80 % you get a note, at 100 % an alert. With <b>block</b>, the program is blocked in Windows Firewall until the next period starts (you can remove the block earlier on the Blocking tab). The all-programs limit only warns.',
+      '<b>Period starts on</b>: the day your data plan renews. Changing it counts this period again from the daily history.',
+    ])}`;
+  if (!u) { setHtml($('#data'), head + `<div class="empty">${esc(state.usageErr || 'Loading…')}</div>`); return; }
+  const p = u.period;
+  const chips = u.periods.map(x => `<button class="${p && x.start === p.start ? 'on' : ''}" data-ps="${esc(x.start)}"><b>${esc(periodLabel(x))}</b><small>${fmtB(x.out + x.in)}</small></button>`).join('');
+  if (!p) { setHtml($('#data'), head + `<div class="days">${chips}</div><div class="empty">Nothing counted yet.</div>`); return; }
+  const current = u.periods.length && p.start === u.periods[0].start;
+  const lim = key => (u.limits || []).find(l => l.key === key);
+  const total = lim('');
+  const used = p.out + p.in;
+  const daysLeft = current ? Math.max(0, Math.ceil((new Date(p.end + 'T00:00:00') - Date.now()) / 86400000)) : 0;
+  const maxApp = Math.max(1, ...p.apps.map(a => a.out + a.in));
+  const editor = a => {
+    const l = lim(a.key);
+    const unit = l && l.bytes < 1073741824 ? 'MB' : 'GB';
+    return `<tr class="subrows"><td colspan="6"><div class="addrow" style="padding:6px 0 10px">
+      <span>Monthly limit for <b>${esc(a.name)}</b>:</span><input type="number" id="ul-v" min="1" step="0.1" style="width:110px" value="${l ? sizeIn(l.bytes, unit) : ''}" placeholder="e.g. 5">
+      <select id="ul-u"><option ${unit === 'MB' ? 'selected' : ''}>MB</option><option ${unit === 'GB' ? 'selected' : ''}>GB</option></select>
+      ${a.key.includes('\\') ? `<label class="check"><input type="checkbox" id="ul-b" ${l && l.block ? 'checked' : ''}> block it when reached (until ${esc(p.end)})</label>` : ''}
+      <button class="btn primary sm" data-ul="save" data-k="${esc(a.key)}" data-n="${esc(a.name)}">Save</button>${l ? `<button class="btn sm" data-ul="del" data-k="${esc(a.key)}" data-n="${esc(a.name)}">Remove limit</button>` : ''}<button class="btn sm" data-ul="cancel">Cancel</button></div></td></tr>`;
+  };
+  const rows = p.apps.map(a => {
+    const l = lim(a.key);
+    const t = a.out + a.in;
+    return `<tr data-k="${esc(a.key)}"><td><span class="pname">${esc(friendly({ name: a.name, exe: a.key }))}</span>${a.blocked ? ' <span class="tag high">blocked</span>' : ''}<div class="sub ell" style="display:block;max-width:420px">${esc(a.key)}</div></td>
+      <td class="r num">${fmtB(a.out)}</td><td class="r num">${fmtB(a.in)}</td><td class="r num"><b>${fmtB(t)}</b><div class="pbar"><i style="width:${Math.max(1, t / maxApp * 100).toFixed(1)}%"></i></div></td>
+      <td>${l ? `${fmtB(l.bytes)} <span class="sub">${Math.round(t / l.bytes * 100)} %${l.block ? ' · blocks' : ''}</span>${pctBar(t, l.bytes)}` : '<span class="sub">–</span>'}</td>
+      <td class="r">${current ? `<button class="btn sm" data-ul="edit" data-k="${esc(a.key)}">${l ? 'Change' : 'Limit…'}</button>` : ''}</td></tr>${state.usageEdit === a.key && current ? editor(a) : ''}`;
+  }).join('');
+  setHtml($('#data'), head + `<div class="days">${chips}</div>
+    <div class="panel sec" style="margin-top:12px">
+      <div class="sech">${esc(periodLabel(p))} ${current ? `<span class="tag">${daysLeft} day${daysLeft === 1 ? '' : 's'} left</span>` : ''}</div>
+      <div class="status-line"><span>Total: <b class="num">${fmtB(used)}</b></span><span>Sent: <b class="num">${fmtB(p.out)}</b></span><span>Received: <b class="num">${fmtB(p.in)}</b></span><span>Programs: <b class="num">${p.n}</b></span>
+        ${total ? `<span>All-programs limit: <b class="num">${fmtB(total.bytes)}</b> (${Math.round(used / total.bytes * 100)} %)</span>` : ''}</div>
+      ${total ? `<div style="padding:0 18px 12px">${pctBar(used, total.bytes)}</div>` : ''}
+      ${p.partial ? '<p class="note">Part of this period comes from the daily history (before this version of Kestryl): hidden trusted traffic before then is not included.</p>' : ''}
+      ${current ? `<div class="srow"><div><b>Period starts on</b><small>The day of the month your data plan renews</small></div>
+        <div class="ctl"><select id="u-day">${Array.from({ length: 28 }, (_, i) => `<option value="${i + 1}" ${u.day === i + 1 ? 'selected' : ''}>day ${i + 1}</option>`).join('')}</select></div></div>
+      <div class="srow"><div><b>Limit for all programs together</b><small>A note at 80 %, an alert at 100 %</small></div>
+        <div class="ctl"><input type="number" id="u-total" min="0" step="1" style="width:110px" value="${total ? sizeIn(total.bytes, 'GB') : ''}" placeholder="GB" data-keep><span class="muted">GB</span><button class="btn" id="u-total-save">Save</button></div></div>` : ''}
+    </div>
+    <div class="box" style="margin-top:12px"><table class="grid"><thead><tr><th>Program</th><th class="r">Sent</th><th class="r">Received</th><th class="r">Total</th><th>Limit</th><th></th></tr></thead><tbody>
+      ${rows || '<tr><td colspan="6" class="empty">Nothing counted in this period.</td></tr>'}</tbody></table></div>`);
+  if ($('#u-day')) $('#u-day').onchange = async e => { await act('usage_day', { day: +e.target.value }, e.target); loadUsage(null); };
+  if ($('#u-total-save')) $('#u-total-save').onclick = async e => {
+    const gb = +$('#u-total').value || 0;
+    await act('usage_limit', { key: '', name: 'All programs', bytes: Math.round(gb * 1073741824), block: false }, e.currentTarget);
+    loadUsage();
+  };
+}
+
+$('#data').addEventListener('click', async e => {
+  const c = e.target.closest('[data-ps]');
+  if (c) return loadUsage(c.dataset.ps);
+  const b = e.target.closest('[data-ul]');
+  if (!b) return;
+  const d = b.dataset;
+  if (d.ul === 'edit') { state.usageEdit = state.usageEdit === d.k ? null : d.k; renderUsage(); setTimeout(() => { const x = $('#ul-v'); if (x) x.focus(); }, 30); }
+  if (d.ul === 'cancel') { state.usageEdit = null; renderUsage(); }
+  if (d.ul === 'save') {
+    const v = +$('#ul-v').value;
+    if (!v) return flash('Enter a limit, like 5 GB.', true);
+    const bytes = Math.round(v * ($('#ul-u').value === 'GB' ? 1073741824 : 1048576));
+    if (await act('usage_limit', { key: d.k, name: d.n, bytes, block: !!($('#ul-b') && $('#ul-b').checked) }, b)) { state.usageEdit = null; loadUsage(); }
+  }
+  if (d.ul === 'del' && (await act('usage_limit', { key: d.k, name: d.n, bytes: 0, block: false }, b))) { state.usageEdit = null; loadUsage(); }
+});
+
+// ---------------------------------------------------------------- devices on the network
+
+async function loadDevices() {
+  try { state.dev = await invoke('devices_view'); state.devErr = ''; } catch (e) { state.devErr = String(e); }
+  if (state.tab === 'devices') renderDevices();
+}
+const DKIND = {
+  router: ['Router', 'E968'], pc: ['Computer', 'E7F8'], mac: ['Mac', 'E7F8'], phone: ['Phone', 'E8EA'], tablet: ['Tablet', 'E70A'],
+  tv: ['TV or streamer', 'E7F4'], speaker: ['Speaker', 'E767'], printer: ['Printer or scanner', 'E749'], nas: ['Storage (NAS)', 'EDA2'],
+  camera: ['Camera', 'E722'], console: ['Game console', 'E7FC'], iot: ['Smart home', 'E80F'], network: ['Network equipment', 'E839'], '': ['Unknown device', 'E9CE'],
+};
+const devName = d => d.custom || d.names[0] || (d.vendor ? `${d.vendor.split(/[ ,]/)[0]} device` : d.random_mac ? 'Phone or tablet' : 'Unknown device');
+
+const ipNum = ip => String(ip || '').split('.').map(Number).reduce((x, y) => x * 256 + (y || 0), 0);
+const DEV_SORT = {
+  def: ['Router and this PC first', (a, b) => (b.gateway - a.gateway) || (b.me - a.me) || (b.online - a.online)],
+  name: ['Name A–Z', (a, b) => devName(a).localeCompare(devName(b), undefined, { numeric: true, sensitivity: 'base' })],
+  ip: ['Address', () => 0],
+  vendor: ['Maker', (a, b) => (a.vendor || '￿').localeCompare(b.vendor || '￿') || devName(a).localeCompare(devName(b))],
+  kind: ['Kind', (a, b) => (DKIND[a.kind] || DKIND[''])[0].localeCompare((DKIND[b.kind] || DKIND[''])[0])],
+  first: ['Newest first', (a, b) => (b.first || 0) - (a.first || 0)],
+  online: ['Online first', (a, b) => (b.online - a.online) || (b.last || 0) - (a.last || 0)],
+};
+function renderDevices() {
+  const v = state.dev;
+  const head = `    <p class="lead">Every phone, computer, TV, printer and smart device on the same Wi-Fi or cable network as this PC, with the names and details the devices give away about themselves.</p>
+    ${help('dev', [
+      '<b>Scan</b> asks every address of this network for its hardware address (a device has to answer that to be on the network at all, even if it ignores ping), then listens for what devices announce: names your router knows, Windows and NAS names, Bonjour names and services (phones, Macs, TVs, speakers, printers, Chromecasts) and UPnP details (routers, TVs, NAS boxes). Nothing is sent outside your network and no ports are tried.',
+      'The maker comes from the first half of the hardware address, from Wireshark\'s public vendor list (downloaded once a month).',
+      '<b>Private address</b>: phones and tablets use a made-up hardware address per Wi-Fi network, so their maker is unknown. Most iPhones and Android phones show up like this.',
+      '<b>New device</b>: Kestryl remembers the devices of each network (by its router). When one shows up for the first time after the first scan, you get a note, also between scans (Windows\' own list of nearby devices is checked every 5 minutes, without sending anything).',
+      '<b>Worth a look</b>: a device you don\'t own on your home network. Change your Wi-Fi password and check the list again. On an office or public network, many unknown devices are normal.',
+    ])}`;
+  if (!v) { setHtml($('#devices'), head + `<div class="empty">${esc(state.devErr || 'Loading…')}</div>`); return; }
+  const q = (state.devQ || '').toLowerCase();
+  const all = v.devices || [];
+  const list = all.filter(d => (state.devOff || d.online) && (!q || [devName(d), d.ip, d.mac, d.vendor, d.model, ...(d.names || []), ...(d.services || [])].join(' ').toLowerCase().includes(q)))
+    .sort((a, b) => (DEV_SORT[state.devSort] || DEV_SORT.def)[1](a, b) || ipNum(a.ip) - ipNum(b.ip));
+  const net = v.network;
+  const card = d => {
+    const [kind, ic] = DKIND[d.kind] || DKIND[''];
+    const editing = state.devEdit === (d.mac || d.ip);
+    return `<div class="dev ${d.online ? '' : 'off'} ${d.new ? 'isnew' : ''}">
+      <i class="ic">&#x${ic};</i>
+      <div class="dm">
+        <div class="dn">${editing ? `<input type="text" id="dev-name" value="${esc(d.custom || devName(d))}" maxlength="60" spellcheck="false"> <button class="btn sm primary" data-dv="save" data-m="${esc(d.mac || d.ip)}">Save</button>` : `<b>${esc(devName(d))}</b>`}
+          ${d.me ? '<span class="tag">this PC</span>' : ''}${d.gateway ? '<span class="tag">router</span>' : ''}${d.new ? '<span class="tag med">new</span>' : ''}${d.online ? '' : '<span class="tag">not seen now</span>'}</div>
+        <div class="sub">${esc([kind, d.model, d.vendor].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i).join(' · '))}${d.random_mac ? ' · <span class="hint" data-pop="Phones and tablets use a made-up hardware address on each Wi-Fi network, so the maker is unknown.">private address</span>' : ''}</div>
+        <div class="sub dline"><span class="mono">${esc(d.ip)}</span><span class="mono adv">${esc(d.mac || 'no hardware address')}</span>${d.workgroup ? `<span>${esc(d.workgroup)}</span>` : ''}</div>
+        ${(d.names || []).length > 1 || (d.custom && d.names.length) ? `<div class="sub">Also known as: ${esc(d.names.filter(n => n !== devName(d)).join(', '))}</div>` : ''}
+        ${(d.services || []).length ? `<div class="tags">${d.services.map(x => `<span class="tag">${esc(x)}</span>`).join('')}</div>` : ''}
+        <div class="sub">First seen ${fmtDay(d.first)}${d.online ? '' : ` · last seen ${ago(d.last)}`}</div>
+      </div>
+      <div class="da">${editing ? `<button class="btn sm" data-dv="cancel">Cancel</button>` : `<button class="btn sm" data-dv="rename" data-m="${esc(d.mac || d.ip)}">Rename</button>`}${d.me ? '' : `<button class="btn sm" data-dv="forget" data-m="${esc(d.mac || d.ip)}" title="Remove it from the list">Forget</button>`}</div>
+    </div>`;
+  };
+  setHtml($('#devices'), head + `
+    <div class="bar in" style="margin-top:8px">
+      <button class="btn primary" id="dev-scan" ${v.scanning ? 'disabled' : ''}>${v.scanning ? 'Scanning…' : 'Scan now'}</button>
+      <span class="muted">${v.scanning ? esc(v.stage) : net ? `Last scan ${ago(net.last_scan)} · network ${esc(net.subnet)}${net.gateway ? ` · router ${esc(net.gateway)}` : ''}` : 'Not scanned yet'}</span>
+      <div class="grow"></div>
+      <label class="search"><i class="ic">&#xE721;</i><input id="dev-q" type="search" placeholder="Filter devices" spellcheck="false" value="${esc(state.devQ || '')}"></label>
+      <label class="sortsel" title="Sort the devices"><span>Sort</span><select id="dev-sort">${Object.entries(DEV_SORT).map(([k, [l]]) => `<option value="${k}" ${(state.devSort || 'def') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label class="check"><input type="checkbox" id="dev-off" ${state.devOff ? 'checked' : ''}> Not seen now</label>
+      <label class="check" data-pop="A note on the Alerts page when a device shows up on this network for the first time"><input type="checkbox" id="dev-alerts" ${v.alerts ? 'checked' : ''}> Note new devices</label>
+    </div>
+    ${v.err ? `<div class="banner bad" style="margin:8px 0">${esc(v.err)}</div>` : ''}
+    <p class="muted" style="margin:4px 0 10px">${all.length ? `${all.filter(d => d.online).length} online now, ${all.length} known on this network${list.length !== all.length ? ` · showing ${list.length}` : ''}` : ''}</p>
+    <div class="devgrid">${list.map(card).join('') || `<div class="empty">${v.scanning ? 'Looking…' : all.length ? 'Nothing matches.' : 'Press Scan now to see who is on this network.'}</div>`}</div>`);
+  $('#dev-scan').onclick = async e => { await act('devices_scan', {}, e.currentTarget); loadDevices(); };
+  $('#dev-q').oninput = e => { state.devQ = e.target.value; renderDevices(); };
+  $('#dev-sort').onchange = e => { state.devSort = e.target.value; renderDevices(); };
+  $('#dev-off').onchange = e => { state.devOff = e.target.checked; renderDevices(); };
+  $('#dev-alerts').onchange = e => act('set_device_alerts', { on: e.target.checked }).then(loadDevices);
+}
+
+$('#devices').addEventListener('click', async e => {
+  const b = e.target.closest('[data-dv]');
+  if (!b) return;
+  const d = b.dataset;
+  if (d.dv === 'rename') { state.devEdit = d.m; renderDevices(); setTimeout(() => { const x = $('#dev-name'); if (x) { x.focus(); x.select(); } }, 30); }
+  if (d.dv === 'cancel') { state.devEdit = null; renderDevices(); }
+  if (d.dv === 'save') { if (await act('device_rename', { mac: d.m, name: $('#dev-name').value }, b)) { state.devEdit = null; loadDevices(); } }
+  if (d.dv === 'forget' && (await ask('Forget this device?', 'It is removed from the list. If it is still on the network, it shows up again (as new) at the next scan.', 'Forget'))) { await act('device_forget', { mac: d.m }, b); loadDevices(); }
+});
+$('#devices').addEventListener('keydown', e => {
+  if (e.target.id === 'dev-name' && e.key === 'Enter') { const b = $('#devices [data-dv="save"]'); if (b) b.click(); }
+  if (e.target.id === 'dev-name' && e.key === 'Escape') { state.devEdit = null; renderDevices(); }
+});
+
+// ---------------------------------------------------------------- ad and tracker blocking
+
+async function loadAdblock() {
+  try { state.ab = await invoke('adblock_state'); state.abErr = ''; } catch (e) { state.abErr = String(e); }
+  if (state.tab === 'adblock') renderAdblock();
+}
+
+function renderAdblock() {
+  const v = state.ab;
+  const head = `    <p class="lead">Lists of ad, tracking and malware servers, blocked for every program on this PC: browsers, apps and games. Pick the lists, add your own, and allow a name if a site breaks.</p>
+    ${help('ab', [
+      '<b>How</b>: Kestryl writes the names on the lists you pick into Windows\' hosts file, in a section of its own. Windows then answers them with 0.0.0.0, so ads and trackers never load. It keeps working while Kestryl is closed. Turning it off, or uninstalling Kestryl, removes the section again; your own lines in the file are never touched.',
+      '<b>Exact names</b>: the hosts file has no wildcards, so a list entry blocks that name, not every name under it. Lists are made with that in mind.',
+      'Names Windows, Microsoft Defender and Kestryl need (Windows Update, Microsoft sign-in, certificate checks, GitHub) are never written: Defender reports a hosts file that blocks Microsoft\'s own servers.',
+      '<b>Big lists</b> (over about 120,000 names) can make Windows\' name lookups slower. The recommended two together are about 65,000.',
+      'Browsers with "Secure DNS" (DNS over HTTPS) still read the hosts file first, so blocking keeps working. Some antivirus programs protect the hosts file; if Kestryl cannot write it, allow Kestryl there.',
+      'Lists are downloaded straight from their publishers once a day; nothing about this PC is sent.',
+    ])}`;
+  if (!v) { setHtml($('#adblock'), head + `<div class="empty">${esc(state.abErr || 'Loading…')}</div>`); return; }
+  const a = v.applied || {};
+  const paused = v.paused_until > Date.now();
+  const total = (v.lists || []).filter(l => l.on).reduce((x, l) => x + (l.n || l.approx), 0) + (v.custom || []).filter(c => c.on).reduce((x, c) => x + c.n, 0);
+  const st = v.stats || {};
+  const status = !v.on ? 'Off: nothing is blocked' : paused ? `Paused until ${clockShort(v.paused_until)}` : a.err ? `<span class="err-text">${esc(a.err)}</span>` : a.t ? `Blocking <b>${(a.names || 0).toLocaleString()}</b> names${a.capped ? ` (the first ${v.max.toLocaleString()}; the lists you picked have more)` : ''} · ${(st.total || 0).toLocaleString()} look-ups blocked today` : 'Starting…';
+  const listRow = l => `<tr class="${l.on ? '' : 'dim'}"><td><label class="check"><input type="checkbox" data-abl="${esc(l.id)}" ${l.on ? 'checked' : ''}></label></td>
+    <td class="wrap"><b>${esc(l.name)}</b>${l.id === 'oisd_small' || l.id === 'pgl' ? ' <span class="tag ok">recommended</span>' : ''}${l.id === 'adguard' ? ' <span class="tag med">very large</span>' : ''}<div class="sub">${esc(l.desc)}</div>${l.err ? `<div class="sub err-text">${esc(l.err)}</div>` : ''}</td>
+    <td><span class="tag">${l.kind === 'ads' ? 'ads' : 'trackers'}</span></td>
+    <td class="r num">${l.n ? l.n.toLocaleString() : `<span class="muted">~${l.approx.toLocaleString()}</span>`}</td><td class="muted">${l.t ? ago(l.t) : l.on ? 'not yet' : '–'}</td></tr>`;
+  const own = (kind, items, ph) => `<div class="panel sec" style="margin:0"><div class="sech">${kind === 'block' ? 'Always block' : 'Never block'}</div>
+      <p class="sd">${kind === 'block' ? 'Names to block even if no list has them.' : 'Names to let through even if a list blocks them: use this when a site or app breaks.'}</p>
+      <div class="addrow"><input type="text" id="abn-${kind}" placeholder="${ph}" spellcheck="false" style="flex:1" data-keep><button class="btn" data-abn-add="${kind}">Add</button></div>
+      ${items.length ? `<div class="box" data-keep-scroll style="max-height:220px"><table class="grid"><tbody>${items.map(n => `<tr><td class="mono wrap">${esc(n)}</td><td class="r"><button class="btn sm" data-abn-del="${kind}" data-v="${esc(n)}">Remove</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">None.</div>'}</div>`;
+  setHtml($('#adblock'), head + `
+    <div class="panel sec" style="margin-top:12px">
+      <div class="srow"><div><b>Block ads and trackers</b><small>${status}${!v.elevated ? ' · needs administrator rights' : ''}</small></div>
+        <label class="check"><input type="checkbox" id="ab-on" ${v.on ? 'checked' : ''}></label></div>
+      ${v.on ? `<div class="sfoot" style="justify-content:flex-start;gap:8px">${paused ? '<button class="btn primary" data-abp="0">Resume now</button>' : '<button class="btn" data-abp="10">Pause 10 minutes</button><button class="btn" data-abp="60">Pause 1 hour</button>'}
+        <div class="grow"></div><button class="btn" id="ab-refresh">Update lists now</button></div>` : ''}
+      ${total > v.big ? `<p class="note err-text">The lists you picked have about ${total.toLocaleString()} names. Windows\' name lookups may get slower with this many; consider fewer lists.</p>` : ''}
+    </div>
+    <div class="panel sec">
+      <div class="sech">Lists <small class="muted" style="font-weight:400">about ${total.toLocaleString()} names picked</small></div>
+      <table class="grid"><thead><tr><th></th><th>List</th><th>Kind</th><th class="r">Names</th><th>Updated</th></tr></thead><tbody>${v.lists.map(listRow).join('')}</tbody></table>
+    </div>
+    <div class="panel sec">
+      <div class="sech">Your own lists</div>
+      <p class="sd">The https:// address of any hosts file, plain list of names, or adblock DNS list (the ||name^ kind). Up to 20.</p>
+      <div class="addrow"><input type="text" id="ab-url" placeholder="https://example.com/blocklist.txt" spellcheck="false" style="flex:1" data-keep><button class="btn" id="ab-url-add">Add list</button></div>
+      ${(v.custom || []).length ? `<table class="grid"><tbody>${v.custom.map(c => `<tr class="${c.on ? '' : 'dim'}"><td><label class="check"><input type="checkbox" data-abc="${esc(c.url)}" ${c.on ? 'checked' : ''}></label></td>
+        <td class="mono wrap">${esc(c.url)}${c.err ? `<div class="sub err-text">${esc(c.err)}</div>` : ''}</td><td class="r num">${c.n ? c.n.toLocaleString() : '–'}</td><td class="muted">${c.t ? ago(c.t) : '–'}</td>
+        <td class="r"><button class="btn sm" data-abc-del="${esc(c.url)}">Remove</button></td></tr>`).join('')}</tbody></table>` : ''}
+    </div>
+    <div class="abown">${own('block', v.block || [], 'ads.example.com')}${own('allow', v.allow || [], 'cdn.example.com')}</div>
+    ${v.on && (st.names || []).length ? `<div class="panel sec" style="margin-top:12px"><div class="sech">Blocked today</div>
+      <div class="abown" style="padding:0 18px 12px">
+        <table class="grid"><thead><tr><th>Name</th><th class="r">Times</th><th></th></tr></thead><tbody>${st.names.map(x => `<tr><td class="mono wrap">${esc(x.name)}</td><td class="r num">${x.n}</td><td class="r"><button class="btn sm" data-abn-allow="${esc(x.name)}" title="Let this name through">Allow</button></td></tr>`).join('')}</tbody></table>
+        <table class="grid"><thead><tr><th>Program</th><th class="r">Blocked look-ups</th></tr></thead><tbody>${(st.apps || []).map(x => `<tr><td>${esc(x.name)}</td><td class="r num">${x.n}</td></tr>`).join('')}</tbody></table>
+      </div></div>` : ''}`);
+  $('#ab-on').onchange = async e => {
+    const on = e.target.checked;
+    if (on && !(await ask('Block ads and trackers?', 'Kestryl downloads the lists you picked and writes their names into a section of its own in Windows\' hosts file. Turning this off removes that section again.', 'Turn on'))) { e.target.checked = false; return; }
+    await act('adblock_set', { on }, e.target);
+    loadAdblock();
+  };
+  if ($('#ab-refresh')) $('#ab-refresh').onclick = e => act('adblock_refresh', {}, e.currentTarget).then(loadAdblock);
+  const addUrl = async () => { const u = $('#ab-url').value.trim(); if (u && (await act('adblock_custom', { url: u, on: true }, $('#ab-url-add')))) { $('#ab-url').value = ''; loadAdblock(); } };
+  $('#ab-url-add').onclick = addUrl;
+  $('#ab-url').onkeydown = e => { if (e.key === 'Enter') addUrl(); };
+  ['block', 'allow'].forEach(k => { const x = $('#abn-' + k); if (x) x.onkeydown = e => { if (e.key === 'Enter') { const b = $(`#adblock [data-abn-add="${k}"]`); if (b) b.click(); } }; });
+}
+
+$('#adblock').addEventListener('click', async e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const d = b.dataset;
+  if (d.abp !== undefined) { await act('adblock_pause', { minutes: +d.abp }, b); loadAdblock(); }
+  if (d.abnAdd) { const x = $('#abn-' + d.abnAdd); const v = x.value.trim(); if (v && (await act('adblock_name', { kind: d.abnAdd, name: v, add: true }, b))) { x.value = ''; loadAdblock(); } }
+  if (d.abnDel) { await act('adblock_name', { kind: d.abnDel, name: d.v, add: false }, b); loadAdblock(); }
+  if (d.abnAllow) { await act('adblock_name', { kind: 'allow', name: d.abnAllow, add: true }, b); flash(`${d.abnAllow} is let through from now on.`); loadAdblock(); }
+  if (d.abcDel) { await act('adblock_custom', { url: d.abcDel, remove: true }, b); loadAdblock(); }
+});
+$('#adblock').addEventListener('change', async e => {
+  const c = e.target;
+  if (c.dataset.abl) { await act('adblock_list', { id: c.dataset.abl, on: c.checked }); loadAdblock(); }
+  if (c.dataset.abc) { await act('adblock_custom', { url: c.dataset.abc, on: c.checked }); loadAdblock(); }
+});
 
 // ---------------------------------------------------------------- HTTPS decryption
 
@@ -2496,12 +3094,12 @@ function renderPeek(r) {
 // ---------------------------------------------------------------- theme
 
 // Follow Windows is everyone's theme until they pick another one in Settings (config.rs DEFAULT_THEME).
-const THEMES = [['system', 'Follow Windows', ['lt', 'dk']], ['kestryl', 'Kestryl', ['ks']], ['dark', 'Dark', ['dk']], ['light', 'Light', ['lt']]];
+const THEMES = [['system', 'Follow Windows', ['lt', 'dk']], ['kestryl', 'Kestryl', ['ks']], ['light', 'Light', ['lt']], ['dark', 'Dark', ['dk']], ['frost-light', 'Frost light', ['frl']], ['frost', 'Frost', ['fr']]];
 const lightQ = matchMedia('(prefers-color-scheme: light)');
 function applyTheme(t) {
-  state.theme = ['dark', 'light', 'kestryl', 'system'].includes(t) ? t : 'system';
+  state.theme = ['dark', 'light', 'kestryl', 'frost', 'frost-light', 'system'].includes(t) ? t : 'system';
   const light = state.theme === 'light' || (state.theme === 'system' && lightQ.matches);
-  document.documentElement.dataset.theme = state.theme === 'kestryl' ? 'kestryl' : light ? 'light' : 'dark';
+  document.documentElement.dataset.theme = ['kestryl', 'frost', 'frost-light'].includes(state.theme) ? state.theme : light ? 'light' : 'dark';
   try { localStorage.setItem('kestryl-theme', document.documentElement.dataset.theme); } catch (e) { /* storage blocked */ }
 }
 lightQ.addEventListener('change', () => { applyTheme(state.theme); if (state.tab === 'status') renderStatus(); });
@@ -2549,6 +3147,12 @@ function switchTab(t) {
   if (t === 'network') { renderNetwork(); if (!state.netExtra) loadNetExtra(); }
   if (t === 'status') { renderStatus(); loadStatus(true); }
   if (t === 'history') { renderHistory(); loadHistory(); }
+  if (t === 'data') { renderUsage(); loadUsage(); }
+  if (t === 'adblock') { renderAdblock(); loadAdblock(); }
+  if (t === 'devices') {
+    renderDevices();
+    loadDevices().then(() => { const v = state.dev; if (v && !v.scanning && (!v.network || Date.now() - v.network.last_scan > 30 * 60000)) invoke('devices_scan').then(loadDevices).catch(() => {}); });
+  }
   tick();
 }
 $('#tabs').onclick = e => { const b = e.target.closest('button[data-tab]'); if (b) switchTab(b.dataset.tab); };
@@ -2588,6 +3192,9 @@ async function tick() {
     else if (state.tab === 'network') await renderNetwork();
     else if (state.tab === 'decrypt') await loadDecrypt();
     else if (state.tab === 'places' && Date.now() - state.placesAt > 30000) await loadPlaces();
+    else if (state.tab === 'data' && state.snapN++ % 10 === 0 && !state.usageEdit) await loadUsage();
+    else if (state.tab === 'devices' && ((state.dev && state.dev.scanning) || state.snapN++ % 15 === 0) && !state.devEdit) await loadDevices();
+    else if (state.tab === 'adblock' && state.snapN++ % 5 === 0) await loadAdblock();
   } catch (e) {
     console.error(e);
   } finally {

@@ -142,6 +142,39 @@ pub fn update_ips(id: &str, domain: &str, ips: &[String]) -> Result<(), String> 
     .map(|_| ())
 }
 
+/// Switches Kestryl rules on or off (block profiles). Rules that no longer exist are skipped.
+pub fn set_enabled(ids: &[String], on: bool) -> Result<(), String> {
+    let ids: Vec<String> = ids.iter().filter(|i| is_own_rule(i)).map(|i| ps_quote(i)).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    run_ps(&format!(
+        "foreach ($n in @({})) {{ Set-NetFirewallRule -Name $n -Enabled {} -ErrorAction SilentlyContinue }}",
+        ids.join(","),
+        if on { "True" } else { "False" }
+    ))
+    .map(|_| ())
+}
+
+/// The dashboard's inbound rule: Kestryl may take connections on `port` from the local network
+/// (Private and Domain networks only). None removes it.
+pub const WEB_RULE: &str = "Kestryl-web";
+pub fn web_rule(port: Option<u16>) -> Result<(), String> {
+    let Some(port) = port else {
+        return run_ps(&format!("Remove-NetFirewallRule -Name {} -ErrorAction SilentlyContinue", ps_quote(WEB_RULE))).map(|_| ());
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
+    run_ps(&format!(
+        "Remove-NetFirewallRule -Name {id} -ErrorAction SilentlyContinue\nNew-NetFirewallRule -Name {id} -Group {g} -DisplayName {dn} -Description {d} -Direction Inbound -Action Allow -Program {exe} -Protocol TCP -LocalPort {port} -RemoteAddress LocalSubnet -Profile Private,Domain | Out-Null",
+        id = ps_quote(WEB_RULE),
+        g = ps_quote(GROUP),
+        dn = ps_quote("Kestryl: read-only dashboard from the local network"),
+        d = ps_quote(&format!("kestryl:web:{port}")),
+        exe = ps_quote(&exe),
+    ))
+    .map(|_| ())
+}
+
 pub fn remove(id: &str) -> Result<(), String> {
     if !is_own_rule(id) {
         return Err("Only rules created by Kestryl can be removed here.".into());
@@ -317,6 +350,23 @@ $s = @(Get-CimInstance Win32_Service -Filter "State='Running'" -ErrorAction Sile
 ConvertTo-Json -InputObject ([pscustomobject]@{ config = $c; neighbors = $n; services = $s }) -Compress -Depth 4"#,
     )?;
     serde_json::from_str(&out).map_err(|e| format!("bad output: {e}"))
+}
+
+/// Ends every open IPv4 TCP connection to another computer except those of `keep` (when only
+/// one program may be online: filters only stop new connections).
+#[cfg(windows)]
+pub fn drop_tcp_except(keep: &std::collections::HashSet<u32>) -> usize {
+    use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
+    let Ok(socks) = get_sockets_info(AddressFamilyFlags::IPV4, ProtocolFlags::TCP) else { return 0 };
+    let pids: std::collections::HashSet<u32> = socks
+        .iter()
+        .filter_map(|s| match &s.protocol_socket_info {
+            ProtocolSocketInfo::Tcp(t) if !t.remote_addr.is_loopback() && !t.remote_addr.is_unspecified() => s.associated_pids.first().copied(),
+            _ => None,
+        })
+        .filter(|p| !keep.contains(p) && *p > 4 && *p != std::process::id())
+        .collect();
+    pids.into_iter().map(|p| drop_tcp(Some(p), None)).sum()
 }
 
 /// Ends open IPv4 TCP connections right away (a new firewall rule only stops new ones).

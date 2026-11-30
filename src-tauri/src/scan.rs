@@ -123,8 +123,9 @@ fn read_result(code: Option<i32>, text: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// Hash, then Defender. A failed scan still keeps the hash.
-pub fn run(path: &str) -> Scan {
+/// Hash, then Defender (unless `skip_defender` says why not: another antivirus has
+/// switched it off). A failed scan still keeps the hash.
+pub fn run(path: &str, skip_defender: Option<&str>) -> Scan {
     let mut s = Scan { state: "clean".into(), stamp: stamp(path), ..Default::default() };
     match sha256_file(path) {
         Ok(h) => s.sha256 = h,
@@ -133,6 +134,11 @@ pub fn run(path: &str) -> Scan {
             s.err = e;
             return s;
         }
+    }
+    if let Some(av) = skip_defender {
+        s.state = "skipped".into();
+        s.err = format!("Microsoft Defender is off because {av} is your antivirus, so only the file's fingerprint was checked against the malware lists.");
+        return s;
     }
     match defender_scan(path) {
         Ok(t) if t.is_empty() => {}
@@ -198,7 +204,7 @@ mod live {
     #[ignore]
     fn live_defender_scan() {
         let p = r"C:\Windows\System32\notepad.exe";
-        let r = super::run(p);
+        let r = super::run(p, None);
         println!("{r:?}");
         assert_eq!(r.sha256.len(), 64);
         assert!(r.state == "clean" || r.state == "error", "{r:?}");

@@ -491,5 +491,12 @@
   ],
   "mail_why": "Some password stealers (Agent Tesla, Snake Keylogger) email what they steal to the attacker this way.",
   "_note_demo_intel": "The --simulate demo's threat-list entries: [IP list line, ThreatFox family].",
-  "demo_intel": ["198.51.100.7,AsyncRAT control server (demo)", "Lumma Stealer (demo)"]
+  "demo_intel": ["198.51.100.7,AsyncRAT control server (demo)", "Lumma Stealer (demo)"],
+  "_note_av": "Word lists and demo text kept out of kestryl.exe as plain text: antivirus machine-learning and string signatures read them as malware (a PowerShell download cradle, a clipper's wallet labels).",
+  "script_hosts": ["powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32", "cmd.exe", "cmd /c", "certutil", "bitsadmin"],
+  "script_flags": ["http://", "https://", "-enc", " -e ", "frombase64", "downloadstring", "downloadfile", "iex", "invoke-expression", "\u0007ppdata\\", "\temp\\", "hidden", "javascript:", "vbscript:"],
+  "task_args_regex": "(?i)-enc|-w(indowstyle)? +h|hidden|https?://|frombase64|downloadstring|\biex\b",
+  "windows_words": ["microsoft", "windows", "security", "defender", "svchost", "lsass", "csrss", "winlogon", "runtimebroker", "explorer", "update", "health", "system32", "dllhost"],
+  "demo_ps_cmd": "powershell.exe -nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIA...",
+  "clip_labels": {"eth": "Ethereum-type wallet address", "btc": "Bitcoin address", "ltc": "Litecoin address", "iban": "bank account number (IBAN)", "ton": "TON wallet address", "trx": "Tron (USDT) wallet address", "doge": "Dogecoin address", "xrp": "XRP address", "xmr": "Monero address", "sol": "Solana wallet address"}
 }

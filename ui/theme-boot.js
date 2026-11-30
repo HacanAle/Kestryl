@@ -4,6 +4,6 @@
 (() => {
   let t = null;
   try { t = localStorage.getItem('kestryl-theme'); } catch (e) { /* storage blocked */ }
-  if (!['dark', 'light', 'kestryl'].includes(t)) t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  if (!['dark', 'light', 'kestryl', 'frost', 'frost-light'].includes(t)) t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
   document.documentElement.dataset.theme = t;
 })();

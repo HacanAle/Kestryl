@@ -59,6 +59,25 @@ pub struct Config {
     pub analytics: HashMap<String, AnalyticsState>,
     /// HTTPS decryption: password hash, lock-out, and what to undo after a crash.
     pub decrypt: crate::decrypt::Cfg,
+    /// Ad and tracker blocking through the hosts file.
+    pub adblock: crate::adblock::Cfg,
+    /// Ask before a new program connects (allow list).
+    pub ask: AskCfg,
+    /// The read-only dashboard in a browser.
+    pub web: crate::web::Cfg,
+    /// Monthly data limits, and the day of the month the data plan renews (1-28).
+    pub limits: Vec<crate::usage::Limit>,
+    pub usage_day: u32,
+    /// Firewall rule id -> when Kestryl removes it (blocks for a limited time).
+    pub expiry: HashMap<String, u64>,
+    /// Block profiles: rules in a profile are only on while that profile is on.
+    pub profiles: Vec<Profile>,
+    /// The profile that is on ("" = none: only the blocks in no profile apply).
+    pub profile: String,
+    /// "Programs to review once" marked as seen: exe key -> what the file was then.
+    pub reviewed: HashMap<String, String>,
+    /// A note when a device shows up on your network for the first time.
+    pub device_alerts: bool,
     /// Settings this version does not know (written by a newer or older Kestryl), kept as
     /// they are so saving here never wipes them.
     #[serde(flatten)]
@@ -95,6 +114,22 @@ pub struct Baseline {
     pub ack: Vec<String>,
     /// 2 = services, drivers, WMI, Winlogon, IFEO and AppInit are in the baseline too.
     pub startup_v: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct AskCfg {
+    pub on: bool,
+    /// Programs that may connect (lower-case paths).
+    pub allowed: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    /// Firewall rule ids that belong to it.
+    pub rules: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -143,6 +178,16 @@ impl Default for Config {
             safe_off: vec![],
             analytics: HashMap::new(),
             decrypt: crate::decrypt::Cfg::default(),
+            adblock: crate::adblock::Cfg::default(),
+            ask: AskCfg::default(),
+            web: crate::web::Cfg::default(),
+            limits: vec![],
+            usage_day: 1,
+            expiry: HashMap::new(),
+            profiles: vec![],
+            profile: String::new(),
+            reviewed: HashMap::new(),
+            device_alerts: true,
             extra: serde_json::Map::new(),
         }
     }
@@ -186,6 +231,9 @@ pub fn write_atomic_in(d: &std::path::Path, name: &str, data: &str) {
         let _ = std::fs::rename(&tmp, d.join(name));
     }
 }
+
+/// Held while settings are saved, so two saves never mix and an older copy never lands last.
+pub static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn save(cfg: &Config) {
     if let Ok(s) = serde_json::to_string_pretty(cfg) {
@@ -235,5 +283,15 @@ mod tests {
         assert_eq!(out["from_a_newer_version"]["a"], 1);
         assert_eq!(out["home_country"], "GB");
         assert!(out.get("extra").is_none());
+    }
+
+    #[test]
+    fn new_settings_have_safe_defaults_for_old_configs() {
+        let c = parse(r#"{"upload_mb":30}"#);
+        assert!(!c.adblock.on && !c.ask.on && !c.web.on && !c.web.lan);
+        assert_eq!(c.usage_day, 1);
+        assert!(c.device_alerts);
+        assert_eq!(c.adblock.lists, vec!["oisd_small".to_string(), "pgl".to_string()]);
+        assert_eq!(c.web.port, crate::web::DEFAULT_PORT);
     }
 }

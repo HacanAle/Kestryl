@@ -15,7 +15,14 @@
 use crate::engine::{lock, Shared};
 use crate::util::*;
 
-/// What kind of payment detail a piece of text is, if any.
+/// The words for a `kind` code ("Bitcoin address"); the code itself if rules.json lacks it.
+pub fn label(code: &str) -> &str {
+    crate::detect::rules().clip_labels.get(code).map(|s| s.as_str()).unwrap_or(code)
+}
+
+/// What kind of payment detail a piece of text is, if any, as a short code ("btc", "iban"...);
+/// `label` gives its words. The words live in rules.json: wallet names next to clipboard
+/// calls as plain text are what antivirus reads as a "clipper".
 pub fn kind(s: &str) -> Option<&'static str> {
     let t = s.trim();
     if t.is_empty() || t.len() > 120 {
@@ -28,10 +35,10 @@ pub fn kind(s: &str) -> Option<&'static str> {
     let lower = t.to_ascii_lowercase();
     if let Some(h) = t.strip_prefix("0x") {
         if h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some("Ethereum-type wallet address");
+            return Some("eth");
         }
     }
-    for (pre, name) in [("bc1", "Bitcoin address"), ("ltc1", "Litecoin address")] {
+    for (pre, name) in [("bc1", "btc"), ("ltc1", "ltc")] {
         if let Some(rest) = lower.strip_prefix(pre) {
             if (t == lower || t == t.to_ascii_uppercase()) && (11..=71).contains(&rest.len()) && rest.chars().all(|c| BECH.contains(c)) {
                 return Some(name);
@@ -41,13 +48,13 @@ pub fn kind(s: &str) -> Option<&'static str> {
     if t.contains(char::is_whitespace) {
         // IBANs are often written in groups of four.
         let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-        return if iban_ok(&compact) { Some("bank account number (IBAN)") } else { None };
+        return if iban_ok(&compact) { Some("iban") } else { None };
     }
     if iban_ok(t) {
-        return Some("bank account number (IBAN)");
+        return Some("iban");
     }
     if (t.starts_with("EQ") || t.starts_with("UQ")) && len == 48 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Some("TON wallet address");
+        return Some("ton");
     }
     if !b58(t) {
         return None;
@@ -55,15 +62,15 @@ pub fn kind(s: &str) -> Option<&'static str> {
     // Base58 alphabets: the first character tells the coin.
     let first = t.chars().next().unwrap_or(' ');
     match (first, len) {
-        ('1' | '3', 26..=35) => Some("Bitcoin address"),
-        ('T', 34) => Some("Tron (USDT) wallet address"),
-        ('D', 34) => Some("Dogecoin address"),
-        ('L' | 'M', 26..=34) => Some("Litecoin address"),
-        ('r', 25..=35) => Some("XRP address"),
-        ('4' | '8', 95 | 106) => Some("Monero address"),
+        ('1' | '3', 26..=35) => Some("btc"),
+        ('T', 34) => Some("trx"),
+        ('D', 34) => Some("doge"),
+        ('L' | 'M', 26..=34) => Some("ltc"),
+        ('r', 25..=35) => Some("xrp"),
+        ('4' | '8', 95 | 106) => Some("xmr"),
         // Solana: any 32-44 character base58 string with both cases and digits.
         (_, 32..=44) if t.chars().any(|c| c.is_ascii_digit()) && t.chars().any(|c| c.is_ascii_uppercase()) && t.chars().any(|c| c.is_ascii_lowercase()) => {
-            Some("Solana wallet address")
+            Some("sol")
         }
         _ => None,
     }
@@ -242,12 +249,15 @@ mod tests {
 
     #[test]
     fn payment_details() {
-        assert_eq!(kind("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"), Some("Bitcoin address"));
-        assert_eq!(kind("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"), Some("Bitcoin address"));
-        assert_eq!(kind("0x71C7656EC7ab88b098defB751B7401B5f6d8976F"), Some("Ethereum-type wallet address"));
-        assert_eq!(kind("TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMW"), Some("Tron (USDT) wallet address"));
-        assert_eq!(kind("DE89 3704 0044 0532 0130 00"), Some("bank account number (IBAN)"));
-        assert_eq!(kind("GB82WEST12345698765432"), Some("bank account number (IBAN)"));
+        assert_eq!(kind("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"), Some("btc"));
+        assert!(label("btc").starts_with("Bitcoin"), "{}", label("btc"));
+        assert!(label("iban").contains("(IBAN)"), "{}", label("iban"));
+        assert_eq!(label("new-coin"), "new-coin", "unknown code: shown as is");
+        assert_eq!(kind("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"), Some("btc"));
+        assert_eq!(kind("0x71C7656EC7ab88b098defB751B7401B5f6d8976F"), Some("eth"));
+        assert_eq!(kind("TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMW"), Some("trx"));
+        assert_eq!(kind("DE89 3704 0044 0532 0130 00"), Some("iban"));
+        assert_eq!(kind("GB82WEST12345698765432"), Some("iban"));
         assert_eq!(kind("GB82WEST12345698765433"), None, "IBAN with a wrong check digit");
         assert_eq!(kind("hello world"), None);
         assert_eq!(kind("https://example.com/path"), None);

@@ -45,7 +45,9 @@ $wh = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Interne
 if ($wh -and $wh.Length -ge 16) { $fl = [BitConverter]::ToInt32($wh, 8); $ln = [BitConverter]::ToInt32($wh, 12); if (($fl -band 2) -and $ln -gt 0 -and $wh.Length -ge 16 + $ln) { $wp = [Text.Encoding]::ASCII.GetString($wh, 16, $ln) } }
 $r.proxy = [pscustomobject]@{ on = ([int]$is.ProxyEnable -eq 1); server = [string]$is.ProxyServer; pac = [string]$is.AutoConfigURL; winhttp = $wp }
 $hp = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
-$r.hosts = @(Get-Content -LiteralPath $hp -ErrorAction SilentlyContinue | ForEach-Object { ($_ -replace '#.*$', '').Trim() } | Where-Object { $_ })
+$kin = $false
+$r.hosts = @(Get-Content -LiteralPath $hp -ErrorAction SilentlyContinue | ForEach-Object {
+  if ($_ -like '# >>> Kestryl*') { $kin = $true } elseif ($_ -like '# <<< Kestryl*') { $kin = $false } elseif (-not $kin) { ($_ -replace '#.*$', '').Trim() } } | Where-Object { $_ })
 $st = New-Object System.Collections.ArrayList
 function Add-St($where, $name, $cmd) {
   $c = [string]$cmd; $exe = ''
@@ -75,7 +77,7 @@ foreach ($d in @([Environment]::GetFolderPath('Startup'), [Environment]::GetFold
 $sr = $env:SystemRoot
 # Tasks in \Microsoft\ are Windows' own; malware hides its tasks there, so the odd ones count:
 # a program outside Windows / Program Files / Defender, or a hidden, encoded or downloading script.
-$odd = { param($x, $a) ($x -match '[\\/]' -and $x -notlike "$sr\*" -and $x -notlike "$env:ProgramFiles\*" -and $x -notlike "${env:ProgramFiles(x86)}\*" -and $x -notlike "$env:ProgramData\Microsoft\Windows Defender\*") -or $x -like '*\Temp\*' -or $a -match '(?i)-enc|-w(indowstyle)? +h|hidden|https?://|frombase64|downloadstring|\biex\b' }
+$odd = { param($x, $a) ($x -match '[\\/]' -and $x -notlike "$sr\*" -and $x -notlike "$env:ProgramFiles\*" -and $x -notlike "${env:ProgramFiles(x86)}\*" -and $x -notlike "$env:ProgramData\Microsoft\Windows Defender\*") -or $x -like '*\Temp\*' -or $a -match $sneaky }
 Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Disabled' } | ForEach-Object {
   $tn = $_.TaskPath + $_.TaskName; $ms = $_.TaskPath -like '\Microsoft\*'
   foreach ($a in @($_.Actions)) { if ($a.Execute) {
@@ -144,7 +146,12 @@ ConvertTo-Json -InputObject ([pscustomobject]$r) -Compress -Depth 5
 
 pub fn run() -> Result<Value, String> {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-    let out = run_ps_timeout(&format!("$ownExe = {}\n{SCRIPT}", ps_quote(&exe)), 180)?;
+    // The pattern for hidden, encoded or downloading task arguments comes from rules.json.
+    let sneaky = match detect::rules().task_args_regex.as_str() {
+        "" => "(?!)".to_string(), // rules not loaded: match nothing rather than everything
+        p => p.to_string(),
+    };
+    let out = run_ps_timeout(&format!("$ownExe = {}\n$sneaky = {}\n{SCRIPT}", ps_quote(&exe), ps_quote(&sneaky)), 180)?;
     serde_json::from_str(&out).map_err(|e| format!("unexpected security-check output: {e}"))
 }
 
@@ -197,12 +204,6 @@ fn hosts_risk(ip: &str, host: &str) -> &'static str {
         _ => "ok",
     }
 }
-
-/// Words of Windows' own components that malware borrows for its startup entries.
-const WINDOWS_WORDS: [&str; 14] = [
-    "microsoft", "windows", "security", "defender", "svchost", "lsass", "csrss", "winlogon", "runtimebroker",
-    "explorer", "update", "health", "system32", "dllhost",
-];
 
 /// Accessibility tools that run at the sign-in screen with full rights.
 const ACCESS_TOOLS: [&str; 7] = ["sethc.exe", "utilman.exe", "osk.exe", "magnify.exe", "narrator.exe", "displayswitch.exe", "atbroker.exe"];
@@ -267,12 +268,12 @@ fn startup_risk(name: &str, exe: &str, cmd: &str, sig: &str) -> (&'static str, C
     let class = detect::classify(&exe_l);
     let file = exe_l.rsplit('\\').next().unwrap_or("");
     let name_l = name.to_lowercase();
-    let scripty = ["powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32", "cmd.exe", "cmd /c", "certutil", "bitsadmin"].iter().any(|s| cmd_l.contains(s));
-    let sneaky = ["http://", "https://", "-enc", " -e ", "frombase64", "downloadstring", "downloadfile", "iex", "invoke-expression", "\\appdata\\", "\\temp\\", "hidden", "javascript:", "vbscript:"]
-        .iter()
-        .any(|s| cmd_l.contains(s));
+    // The word lists live in rules.json: as plain text in the exe they read as a download cradle.
+    let r = detect::rules();
+    let scripty = r.script_hosts.iter().any(|s| cmd_l.contains(s.as_str()));
+    let sneaky = r.script_flags.iter().any(|s| cmd_l.contains(s.as_str()));
     let outside = !matches!(class, Class::System | Class::Installed);
-    let disguised = outside && sig != "Valid" && WINDOWS_WORDS.iter().any(|w| name_l.contains(w) || file.contains(w));
+    let disguised = outside && sig != "Valid" && r.windows_words.iter().any(|w| name_l.contains(w.as_str()) || file.contains(w.as_str()));
     let missing = sig == "Missing";
     if disguised && missing {
         ("high", class, "named like part of Windows, but outside the Windows folder, and its file is gone: a typical leftover of removed malware that still runs at every sign-in")
@@ -300,6 +301,8 @@ pub fn diff(b: &mut Baseline, v: &mut Value, first: bool, now: u64) -> Vec<Findi
     let quiet = first || !b.set;
     let stamp = if quiet { 0 } else { now };
 
+    // Antivirus products registered with Windows (lower case), for their HTTPS-checking roots.
+    let av_names: Vec<String> = v["av"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).map(|n| n.to_lowercase()).collect();
     // Root certificates: a new one can read HTTPS traffic for whoever holds its key.
     if let Some(roots) = v["roots"].as_array_mut() {
         for r in roots.iter_mut() {
@@ -312,10 +315,29 @@ pub fn diff(b: &mut Baseline, v: &mut Value, first: bool, now: u64) -> Vec<Findi
                 r["seen"] = json!(now);
                 continue;
             }
+            // An antivirus that checks HTTPS adds its own root: fine while that antivirus is installed.
+            let subject_l = r["subject"].as_str().unwrap_or("").to_lowercase();
+            let av_root = crate::detect::AV_ROOTS
+                .iter()
+                .find(|(frag, prod)| subject_l.contains(frag) && av_names.iter().any(|n| n.contains(&prod.to_lowercase())))
+                .map(|x| x.1);
+            if let Some(p) = av_root {
+                r["av"] = json!(p);
+            }
             let seen = *b.roots.entry(tp.clone()).or_insert_with(|| {
                 if !quiet {
                     let name = cn(r["subject"].as_str().unwrap_or(""));
                     let key = r["key"].as_bool().unwrap_or(false);
+                    if let Some(p) = av_root {
+                        out.push(f(
+                            "root_cert",
+                            1,
+                            format!("{p} added a root certificate: {name}"),
+                            format!("{p}, your antivirus, checks encrypted (HTTPS) traffic for threats, and needs its own root certificate for that. Normal for {p}. If you uninstall {p} and the certificate stays, remove it: Win+R → certmgr.msc → Trusted Root Certification Authorities."),
+                            tp.clone(),
+                        ));
+                        return stamp;
+                    }
                     out.push(f(
                         "root_cert",
                         if key { 3 } else { 2 },
@@ -662,7 +684,7 @@ mod tests {
         v["proxy"] = json!({ "on": true, "server": "127.0.0.1:8888", "pac": "", "winhttp": "" });
         v["hosts"].as_array_mut().unwrap().push(json!("203.0.113.66 www.mybank.example"));
         v["hosts"].as_array_mut().unwrap().push(json!("127.0.0.1 update.microsoft.com"));
-        v["startup"].as_array_mut().unwrap().push(json!({ "where": "HKCU Run", "name": "svc", "cmd": "powershell -w hidden -enc AAAA", "exe": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "sig": "Valid" }));
+        v["startup"].as_array_mut().unwrap().push(json!({ "where": "HKCU Run", "name": "svc", "cmd": detect::rules().demo_ps_cmd.clone(), "exe": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "sig": "Valid" }));
         v["dns"][0]["servers"].as_array_mut().unwrap().push(json!("198.51.100.53"));
         v["rdp"] = json!(true);
         let found = diff(&mut b, &mut v, false, 2000);

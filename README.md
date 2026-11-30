@@ -34,12 +34,33 @@ It is free and open source, and runs entirely on your PC. You don't need an acco
     <td width="50%"><img src="docs/screenshots/alerts-kestryl.png" alt="Alerts page with the reason and one-click actions"><br><sub><b>Alerts.</b> What happened, why it matters, and buttons to act.</sub></td>
   </tr>
   <tr>
+    <td width="50%"><img src="docs/screenshots/activity-kestryl.png" alt="Activity: live upload and download per program"><br><sub><b>Activity.</b> Every program online, live: internet, local network or both.</sub></td>
     <td width="50%"><img src="docs/screenshots/places-kestryl.png" alt="World map of where data was sent"><br><sub><b>Places.</b> The countries and companies your data went to.</sub></td>
-    <td width="50%"><img src="docs/screenshots/drawer-kestryl.png" alt="Program details: publisher, where it was downloaded from, signals"><br><sub><b>Program details.</b> Who made it, where it came from, what it did.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/adblock-kestryl.png" alt="Ad and tracker blocking with well-known lists"><br><sub><b>Ad blocking.</b> <i>New in 1.9.1.</i> Ads and trackers blocked for every program.</sub></td>
+    <td width="50%"><img src="docs/screenshots/datause-kestryl.png" alt="Data use per program and month, with limits"><br><sub><b>Data use.</b> <i>New in 1.9.1.</i> Which app uses your data, with limits.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/devices-kestryl.png" alt="Devices on your network with names, makers and models"><br><sub><b>Devices.</b> <i>New in 1.9.1.</i> Everything on your network, and who just joined.</sub></td>
+    <td width="50%"><img src="docs/screenshots/status-frost.png" alt="Status page in the new Frost theme"><br><sub><b>Frost theme.</b> <i>New in 1.9.1.</i> Frosted glass, in light and night.</sub></td>
   </tr>
 </table>
 
-<sub>All screenshots come from Kestryl's built-in demo (<code>Kestryl.exe --simulate</code>). The "malicious" programs in them are made up.</sub>
+<sub>All screenshots come from Kestryl's built-in demo (<code>Kestryl.exe --simulate</code>). The "malicious" programs, devices and numbers in them are made up.</sub>
+
+## What's new in 1.9.1
+
+<p align="center"><img src="docs/assets/whats-new-1.9.1.png" alt="Kestryl 1.9.1: ad and tracker blocking, data use and limits, devices on your network, ask before connecting, only one program online, block profiles, dashboard in your browser, Frost themes" width="100%"></p>
+
+- **Ad and tracker blocking** for every program, from well-known lists (OISD, Peter Lowe, EasyPrivacy, StevenBlack, HaGeZi, AdGuard) or your own.
+- **Data use and limits**: data per program per month or billing period, a note at 80 %, an alert at 100 % and an optional block until the period renews.
+- **Devices on your network**: names, makers and models of everything on your Wi-Fi, with a note when a new device joins.
+- **Ask before connecting**: a program that has never been online waits for your OK. **Only one program online** cuts off everything else for a while.
+- **Block profiles and timed blocks**, a **dashboard in your browser** (also on your phone), **Frost** and **Frost light** themes, sortable tables, and an **Internet / Local network / Everything** switch on Activity.
+- **Fewer false alarms**: Docker and other developer tools no longer show up as *"a program that closed too fast"*, and the exe no longer contains text that some antivirus engines mistook for malware.
+
+The full list is in the [changelog](CHANGELOG.md).
 
 ## Why Kestryl
 
@@ -47,7 +68,11 @@ It is free and open source, and runs entirely on your PC. You don't need an acco
 |---|---|
 | 🛰️ **Every program, every byte, every destination** | A live view of each program's upload and download, with the site, country and company it talks to. Windows parts are named in plain words ("Windows Update", not `svchost.exe -k netsvcs`). |
 | 🕵️ **Catches data theft as it happens** | Kestryl ties *file access* to *uploads*. A program that opens your saved browser passwords, crypto wallets or 30 of your documents and then sends data out raises a high alert within seconds. |
-| ⛔ **One-click blocking** | Block an app, an IP, a whole site or an incoming port. Blocks are ordinary Windows Firewall rules, so they keep working when Kestryl is closed. |
+| ⛔ **One-click blocking** | Block an app, an IP, a whole site or an incoming port, for good or for a while, and group blocks into profiles you switch on with one click. Blocks are ordinary Windows Firewall rules, so they keep working when Kestryl is closed. |
+| 🙋 **Ask before connecting** | Optional: a program that has never been online before is held back until you allow or block it in a pop-up. Or let *only one program* online for a while and cut off everything else. |
+| 🚫 **Ad and tracker blocking** | Pick well-known blocklists (OISD, Peter Lowe, EasyPrivacy, StevenBlack, HaGeZi, AdGuard) or add your own; blocked for every program through Kestryl's own section of the hosts file. |
+| 📊 **Data use and limits** | Internet data per program per month or billing period, with a warning at 80 % and 100 % and an optional block until the next period. |
+| 📡 **Devices on your network** | Every phone, PC, TV, printer and smart device on your Wi-Fi, with names, makers and models, and a note when a new one joins. |
 | 🛡️ **A health check for Windows itself** | Defender, firewall, root certificates, proxy, hosts file, DNS, Remote Desktop, shared folders, and every place malware hides to start with Windows (Run keys, tasks, services, WMI, IFEO, the Sticky Keys backdoor). Anything new is reported. |
 | 🌍 **Where your data went** | A world map of each day's uploads by country and company, worked out on your PC from a free offline database. Nothing is looked up online. |
 | 🌙 **While you were away** | When the screen is locked or nobody uses the PC, Kestryl writes down everything that is sent and shows you a report when you're back. |
@@ -55,7 +80,8 @@ It is free and open source, and runs entirely on your PC. You don't need an acco
 | 🎥 **Camera and microphone watch** | Shows which program uses them right now, from Windows' own record, and alerts on unexpected ones. |
 | ☠️ **Known malware servers** | Every connection and DNS lookup is checked against free threat lists (abuse.ch, C2IntelFeeds, Spamhaus DROP, Emerging Threats). |
 | 🔬 **Look inside when you need to** | *Peek* captures one connection for a few seconds and shows whether it is really encrypted and where it really goes. *Decrypt* (password-protected, time-limited) shows what one chosen program sends inside HTTPS. |
-| 👓 **Simple or Advanced** | *Simple* speaks plain words for everyone. *Advanced* adds IPs, ports, PIDs, DNS, command lines and hashes for IT people. Kestryl (the default), Dark, Light and Follow-Windows themes. |
+| 🖥️ **Dashboard in a browser** | Optional read-only page with traffic, alerts, data use and devices, for this PC or your phone on the same network, behind a secret link. |
+| 👓 **Simple or Advanced** | *Simple* speaks plain words for everyone. *Advanced* adds IPs, ports, PIDs, DNS, command lines and hashes for IT people. Kestryl, Frost, Frost light, Dark, Light and Follow-Windows themes. |
 
 ## Built to be trusted
 
@@ -74,8 +100,8 @@ A security tool has full access to your PC, so you shouldn't have to take it on 
 
 | File | For |
 |---|---|
-| **`Kestryl_1.8.6_x64-setup.exe`** | Most people. Installs to *Program Files* (recommended: only administrators can change it there), adds a Start menu entry and an uninstaller. |
-| `Kestryl_1.8.6_x64_portable.exe` | No install. Run it from a folder of your choice, for example a USB stick or for a quick look. |
+| **`Kestryl_1.9.1_x64-setup.exe`** | Most people. Installs to *Program Files* (recommended: only administrators can change it there), adds a Start menu entry and an uninstaller. |
+| `Kestryl_1.9.1_x64_portable.exe` | No install. Run it from a folder of your choice, for example a USB stick or for a quick look. |
 | `SHA256SUMS.txt` | Checksums of both, to verify your download. |
 | Source code (zip / tar.gz) | Added by GitHub to every release. Build it yourself with [docs/BUILDING.md](docs/BUILDING.md). |
 

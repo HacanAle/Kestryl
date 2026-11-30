@@ -24,6 +24,29 @@ pub fn local_day_hour() -> (String, usize) {
     (format!("{y:04}-{m:02}-{d:02}"), ((s % 86400) / 3600) as usize)
 }
 
+/// Local time minus UTC, in ms (Windows' time zone setting, daylight saving included).
+#[cfg(windows)]
+pub fn local_offset_ms() -> i64 {
+    use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    let (l, u) = unsafe { (GetLocalTime(), GetSystemTime()) };
+    let ms = |t: windows::Win32::Foundation::SYSTEMTIME| {
+        days_from_civil(t.wYear as i64, t.wMonth as u32, t.wDay as u32) * 86_400_000
+            + t.wHour as i64 * 3_600_000 + t.wMinute as i64 * 60_000 + t.wSecond as i64 * 1000 + t.wMilliseconds as i64
+    };
+    // Rounded to the minute: the two calls are a moment apart.
+    ((ms(l) - ms(u)) as f64 / 60_000.0).round() as i64 * 60_000
+}
+#[cfg(not(windows))]
+pub fn local_offset_ms() -> i64 {
+    0
+}
+
+/// Local midnight at the start of a date ("2026-12-01"), as ms since the epoch.
+pub fn local_midnight_ms(day: &str) -> Option<u64> {
+    let n = day_number(day)?;
+    u64::try_from(n * 86_400_000 - local_offset_ms()).ok()
+}
+
 /// Days since 1970-01-01 for a date (proleptic Gregorian).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -345,6 +368,21 @@ pub fn in_protected_dir(path: &str) -> bool {
     })
 }
 
+/// true for a program of Windows itself: in the Windows folder, but not in one of the few
+/// folders there that ordinary programs can write to (Temp, Tasks, the print spooler's ...),
+/// where malware likes to hide.
+pub fn windows_owned(path: &str) -> bool {
+    let p = path.to_lowercase();
+    let w = windows_dir().to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let Some(rest) = p.strip_prefix(&format!("{w}\\")) else { return false };
+    const WRITABLE: [&str; 14] = [
+        "temp\\", "tasks\\", "tracing\\", "registration\\", "debug\\", "pla\\", "servicing\\sessions\\",
+        "system32\\tasks", "system32\\spool\\", "system32\\microsoft\\crypto\\", "system32\\com\\dmp\\", "system32\\fxstmp\\",
+        "syswow64\\tasks", "syswow64\\com\\dmp\\",
+    ];
+    !WRITABLE.iter().any(|d| rest.starts_with(d)) && !rest.contains("\\temp\\")
+}
+
 pub fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
@@ -352,19 +390,6 @@ pub fn fnv(s: &str) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
-}
-
-pub fn b64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        s.push(T[(n >> 18) as usize & 63] as char);
-        s.push(T[(n >> 12) as usize & 63] as char);
-        s.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    s
 }
 
 /// Programs Kestryl started itself (PowerShell checks, Defender scans, Packet Monitor), by
@@ -611,7 +636,6 @@ mod tests {
     fn misc() {
         assert!(entropy("aaaa") < 0.01);
         assert!(entropy("a8f3k2m9x7q1z5w4") > 3.5);
-        assert_eq!(b64(b"hello"), "aGVsbG8=");
         assert_eq!(fmt_bytes(1536), "2 KB");
         assert_eq!(ps_quote("it's"), "'it''s'");
     }

@@ -1,3 +1,4 @@
+mod adblock;
 mod analytics;
 mod audit;
 mod away;
@@ -6,6 +7,7 @@ mod collect;
 mod config;
 mod decrypt;
 mod detect;
+mod devices;
 mod engine;
 mod firewall;
 mod geo;
@@ -18,7 +20,10 @@ mod safe;
 mod scan;
 mod sensors;
 mod update;
+mod usage;
 mod util;
+mod web;
+mod wfp;
 
 use engine::{lock, Adapter, Alert, Engine, Shared, SigInfo};
 use serde_json::{json, Value};
@@ -50,6 +55,7 @@ fn need_admin(eng: &Shared) -> Res<()> {
 }
 
 fn persist(eng: &Shared) {
+    let _saving = config::SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (alerts, cfg, today, done, away_r) = {
         let mut e = lock(eng);
         if e.sim {
@@ -64,6 +70,12 @@ fn persist(eng: &Shared) {
     config::save_alerts(&alerts);
     config::save(&cfg);
     away::save(&away_r);
+    let u = {
+        let mut e = lock(eng);
+        e.usage_dirty = false;
+        e.usage.clone()
+    };
+    usage::save(&u);
     for d in &done {
         history::save(d);
     }
@@ -109,6 +121,12 @@ async fn rules(st: State<'_, AppState>) -> Res<Value> {
     let mut e = lock(&st.eng);
     e.fw_check(now_ms(), ids);
     e.set_blocks(&v);
+    let mut v = v;
+    v["expiry"] = json!(e.cfg.expiry);
+    v["profiles_k"] = json!(e.cfg.profiles);
+    v["profile_k"] = json!(e.cfg.profile);
+    v["only"] = json!(e.only);
+    v["now"] = json!(now_ms());
     Ok(v)
 }
 
@@ -238,7 +256,7 @@ fn settings(st: State<AppState>) -> Value {
         "data_dir": config::dir().display().to_string(),
         "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         "elevated": e.elevated, "stats": e.stats, "mode": e.mode, "etw_error": e.etw_error,
-        "file_watch": e.cfg.file_watch, "health": e.health,
+        "file_watch": e.cfg.file_watch, "health": e.health, "file_results": collect::open_stats(),
         "abuse_key_set": !e.cfg.abuse_key.is_empty(), "intel": e.intel.lists, "intel_demo": e.intel.demo,
         "scans": e.scans.values().filter(|s| s.state != "running").count(),
         "advanced": e.cfg.advanced, "clip_guard": e.cfg.clip_guard, "geo": e.geo.info(), "home": e.home,
@@ -756,7 +774,8 @@ async fn scan_file(st: State<'_, AppState>, path: String) -> Res<Value> {
     }
     let sim = lock(&st.eng).sim;
     let p2 = path.clone();
-    let r = if sim { scan::demo(&path) } else { bg(move || Ok(scan::run(&p2))).await? };
+    let skip = lock(&st.eng).defender_skip();
+    let r = if sim { scan::demo(&path) } else { bg(move || Ok(scan::run(&p2, skip.as_deref()))).await? };
     lock(&st.eng).on_scan(now_ms(), &path, r.clone());
     Ok(json!(r))
 }
@@ -887,7 +906,7 @@ fn mute(st: State<AppState>, rule: String, on: bool) -> Res<String> {
 
 #[tauri::command]
 fn set_theme(app: AppHandle, st: State<AppState>, theme: String) -> Res<()> {
-    if !matches!(theme.as_str(), "dark" | "light" | "kestryl" | "system") {
+    if !matches!(theme.as_str(), "dark" | "light" | "kestryl" | "frost" | "frost-light" | "system") {
         return Err("Unknown theme.".into());
     }
     let mut e = lock(&st.eng);
@@ -953,13 +972,62 @@ async fn do_block_app(eng: Shared, exe: String, pid: Option<u32>) -> Res<String>
     Ok(msg)
 }
 
-#[tauri::command]
-async fn block_app(st: State<'_, AppState>, exe: String, pid: Option<u32>) -> Res<String> {
-    do_block_app(st.eng.clone(), exe, pid).await
+/// After a block was made: its time limit (`minutes`) and profile, if chosen. A rule put in a
+/// profile that is off is switched off at once.
+async fn after_block(eng: &Shared, id: &str, minutes: Option<u64>, profile: Option<String>) -> String {
+    let mut note = String::new();
+    let off = {
+        let mut e = lock(eng);
+        if let Some(m) = minutes.filter(|m| *m > 0) {
+            e.cfg.expiry.insert(id.to_string(), now_ms() + m * 60_000);
+            note = format!(" It is removed by itself {}.", if m % 1440 == 0 { format!("in {} day(s)", m / 1440) } else if m % 60 == 0 { format!("in {} hour(s)", m / 60) } else { format!("in {m} minutes") });
+        } else {
+            e.cfg.expiry.remove(id);
+        }
+        let mut off = false;
+        if let Some(p) = profile.filter(|p| !p.is_empty()) {
+            if let Some(pr) = e.cfg.profiles.iter_mut().find(|x| x.name == p) {
+                if !pr.rules.iter().any(|r| r == id) {
+                    pr.rules.push(id.to_string());
+                }
+                off = e.cfg.profile != p;
+                note += &format!(" It belongs to the profile \"{p}\"{}.", if off { ", which is off, so it waits until you switch that profile on" } else { "" });
+            }
+        }
+        e.dirty_cfg = true;
+        off
+    };
+    if off {
+        let ids = vec![id.to_string()];
+        let _ = bg(move || firewall::set_enabled(&ids, false)).await;
+    }
+    save_cfg_now(eng);
+    note
+}
+
+/// Saves the settings right away instead of at the next save (every 5 seconds): for changes
+/// that must survive a crash or a power cut right after, like the end time of a block (lost,
+/// the block would stay for good).
+fn save_cfg_now(eng: &Shared) {
+    let _saving = config::SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = {
+        let mut e = lock(eng);
+        if e.sim {
+            return;
+        }
+        e.take_cfg_for_save()
+    };
+    config::save(&cfg);
 }
 
 #[tauri::command]
-async fn block_ip(st: State<'_, AppState>, ip: String) -> Res<String> {
+async fn block_app(st: State<'_, AppState>, exe: String, pid: Option<u32>, minutes: Option<u64>, profile: Option<String>) -> Res<String> {
+    let msg = do_block_app(st.eng.clone(), exe.clone(), pid).await?;
+    Ok(msg + &after_block(&st.eng, &firewall::rule_id("app", &exe), minutes, profile).await)
+}
+
+#[tauri::command]
+async fn block_ip(st: State<'_, AppState>, ip: String, minutes: Option<u64>, profile: Option<String>) -> Res<String> {
     let ip = ip.trim().to_string();
     if !firewall::valid_ip(&ip) {
         return Err(format!("\"{ip}\" is not an IP address."));
@@ -967,6 +1035,7 @@ async fn block_ip(st: State<'_, AppState>, ip: String) -> Res<String> {
     need_admin(&st.eng)?;
     let ip2 = ip.clone();
     let id = bg(move || firewall::block_ips("ip", &ip2, &[ip2.clone()])).await?;
+    let note = after_block(&st.eng, &id, minutes, profile).await;
     if let Some(n) = parse_net(&ip) {
         lock(&st.eng).blocked_nets.push((id, n));
     }
@@ -975,13 +1044,13 @@ async fn block_ip(st: State<'_, AppState>, ip: String) -> Res<String> {
         Err(_) => 0,
     };
     Ok(format!(
-        "Nothing on this PC can reach {ip} any more.{}",
+        "Nothing on this PC can reach {ip} any more.{}{note}",
         if n > 0 { format!(" Closed {n} open connection(s).") } else { String::new() }
     ))
 }
 
 #[tauri::command]
-async fn block_domain(st: State<'_, AppState>, domain: String) -> Res<String> {
+async fn block_domain(st: State<'_, AppState>, domain: String, minutes: Option<u64>, profile: Option<String>) -> Res<String> {
     let domain = firewall::clean_domain(&domain).ok_or_else(|| format!("\"{domain}\" is not a domain name."))?;
     need_admin(&st.eng)?;
     let known: Vec<String> =
@@ -991,13 +1060,14 @@ async fn block_domain(st: State<'_, AppState>, domain: String) -> Res<String> {
     {
         let mut e = lock(&st.eng);
         e.cfg.domain_blocks.retain(|b| b.domain != domain);
-        e.cfg.domain_blocks.push(config::DomainBlock { domain: domain.clone(), id, ips: ips.clone(), tracker: false });
+        e.cfg.domain_blocks.push(config::DomainBlock { domain: domain.clone(), id: id.clone(), ips: ips.clone(), tracker: false });
         e.dirty_cfg = true;
     }
+    let note = after_block(&st.eng, &id, minutes, profile).await;
     let addrs: Vec<std::net::IpAddr> = ips.iter().filter_map(|i| i.parse().ok()).collect();
     let n = bg(move || Ok(addrs.into_iter().map(|a| firewall::drop_tcp(None, Some(a))).sum::<usize>())).await?;
     Ok(format!(
-        "{domain} is blocked ({} address{}). While Kestryl runs it adds the site's new addresses as they show up and closes connections that get through first.{}",
+        "{domain} is blocked ({} address{}). While Kestryl runs it adds the site's new addresses as they show up and closes connections that get through first.{}{note}",
         ips.len(),
         if ips.len() == 1 { "" } else { "es" },
         if n > 0 { format!(" Closed {n} open connection(s).") } else { String::new() }
@@ -1010,18 +1080,19 @@ async fn unblock(st: State<'_, AppState>, id: String) -> Res<String> {
     let id2 = id.clone();
     bg(move || firewall::remove(&id2)).await?;
     let mut e = lock(&st.eng);
-    e.fw_forget(&id);
-    e.cfg.domain_blocks.retain(|b| b.id != id);
+    e.rule_removed(&id);
     e.blocked_apps.retain(|_, v| *v != id);
     e.blocked_nets.retain(|(v, _)| *v != id);
-    e.dirty_cfg = true;
+    e.wfp_dirty = e.cfg.ask.on; // a program blocked from an ask prompt may be allowed now
     Ok("Rule removed.".into())
 }
 
 #[tauri::command]
-async fn block_port(st: State<'_, AppState>, proto: String, port: u16) -> Res<String> {
+async fn block_port(st: State<'_, AppState>, proto: String, port: u16, minutes: Option<u64>, profile: Option<String>) -> Res<String> {
     need_admin(&st.eng)?;
-    bg(move || firewall::block_port(&proto, port)).await
+    let target = format!("{} {port}", proto.to_ascii_uppercase());
+    let msg = bg(move || firewall::block_port(&proto, port)).await?;
+    Ok(msg + &after_block(&st.eng, &firewall::rule_id("port", &target), minutes, profile).await)
 }
 
 #[tauri::command]
@@ -1106,6 +1177,645 @@ fn reveal(path: String) -> Res<()> {
     own_spawn(&mut cmd).map_err(|e| e.to_string())
 }
 
+// ------------------------------------------------------------------ ad and tracker blocking
+
+#[tauri::command]
+fn adblock_state(st: State<AppState>) -> Value {
+    let e = lock(&st.eng);
+    let mut v = adblock::view(&e.cfg.adblock, &e.adblock_applied);
+    v["stats"] = e.adblock_stats();
+    v["elevated"] = json!(e.elevated);
+    v["now"] = json!(now_ms());
+    v
+}
+
+fn adblock_change(eng: &Shared, f: impl FnOnce(&mut adblock::Cfg)) {
+    let mut e = lock(eng);
+    f(&mut e.cfg.adblock);
+    e.dirty_cfg = true;
+    adblock::APPLY_NOW.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn adblock_set(st: State<AppState>, on: bool) -> Res<String> {
+    need_admin(&st.eng)?;
+    adblock_change(&st.eng, |c| {
+        c.on = on;
+        c.paused_until = 0;
+    });
+    if on {
+        adblock::REFRESH_NOW.store(true, Ordering::Relaxed);
+    }
+    Ok(if on { "Ad and tracker blocking is turning on: downloading the lists…".into() } else { "Ad and tracker blocking is off. Kestryl's lines are removed from the hosts file.".into() })
+}
+
+#[tauri::command]
+fn adblock_list(st: State<AppState>, id: String, on: bool) -> Res<String> {
+    if !adblock::LISTS.iter().any(|l| l.id == id) {
+        return Err("Unknown list.".into());
+    }
+    adblock_change(&st.eng, |c| {
+        c.lists.retain(|x| *x != id);
+        if on {
+            c.lists.push(id.clone());
+        }
+    });
+    if on {
+        adblock::REFRESH_NOW.store(true, Ordering::Relaxed);
+    }
+    Ok(String::new())
+}
+
+/// Adds (on = Some), switches (on = Some) or removes (remove) your own list address.
+#[tauri::command]
+fn adblock_custom(st: State<AppState>, url: String, on: Option<bool>, remove: Option<bool>) -> Res<String> {
+    let url = url.trim().to_string();
+    if !url.starts_with("https://") || url.len() > 500 || url.contains(char::is_whitespace) {
+        return Err("Use a full https:// address of a hosts file, a list of names, or an adblock DNS list.".into());
+    }
+    let remove = remove.unwrap_or(false);
+    let mut added = false;
+    adblock_change(&st.eng, |c| {
+        if remove {
+            c.custom.retain(|x| x.url != url);
+        } else if let Some(x) = c.custom.iter_mut().find(|x| x.url == url) {
+            x.on = on.unwrap_or(true);
+        } else if c.custom.len() < 20 {
+            c.custom.push(adblock::Custom { url: url.clone(), on: on.unwrap_or(true) });
+            added = true;
+        }
+    });
+    if added || on == Some(true) {
+        adblock::REFRESH_NOW.store(true, Ordering::Relaxed);
+    }
+    Ok(if added { "List added. Downloading it…".into() } else { String::new() })
+}
+
+/// Your own names: kind "block" or "allow".
+#[tauri::command]
+fn adblock_name(st: State<AppState>, kind: String, name: String, add: bool) -> Res<String> {
+    let n = adblock::clean(&firewall::clean_domain(&name).unwrap_or(name.clone())).ok_or_else(|| format!("\"{name}\" is not a name like ads.example.com."))?;
+    if kind == "block" && adblock::protected(&n) && add {
+        return Err(format!("{n} is needed by Windows, Microsoft Defender or Kestryl, so it is never blocked here. Use Block something below to block it in Windows Firewall instead."));
+    }
+    adblock_change(&st.eng, |c| {
+        let list = if kind == "allow" { &mut c.allow } else { &mut c.block };
+        list.retain(|x| *x != n);
+        if add {
+            list.push(n.clone());
+        }
+    });
+    Ok(String::new())
+}
+
+#[tauri::command]
+fn adblock_pause(st: State<AppState>, minutes: u64) -> Res<String> {
+    need_admin(&st.eng)?;
+    adblock_change(&st.eng, |c| c.paused_until = if minutes == 0 { 0 } else { now_ms() + minutes.min(24 * 60) * 60_000 });
+    Ok(if minutes == 0 { "Blocking ads and trackers again.".into() } else { format!("Ad and tracker blocking paused for {minutes} minutes.") })
+}
+
+#[tauri::command]
+fn adblock_refresh() -> Res<String> {
+    adblock::REFRESH_NOW.store(true, Ordering::Relaxed);
+    Ok("Downloading the lists again…".into())
+}
+
+/// Ad blocking in the background: applies changes, re-applies after a pause, refreshes lists daily.
+fn adblock_loop(eng: Shared) {
+    std::thread::sleep(Duration::from_secs(4));
+    let mut last_refresh = 0u64;
+    let mut first = true;
+    // A write that failed (the file held by another program) is tried again: 5 s, 10 s, ... 1 min.
+    let mut retry_at = 0u64;
+    let mut retry_gap = 5_000u64;
+    loop {
+        let now = now_ms();
+        let (cfg, elevated, sim) = {
+            let mut e = lock(&eng);
+            if e.cfg.adblock.paused_until != 0 && e.cfg.adblock.paused_until <= now {
+                e.cfg.adblock.paused_until = 0;
+                e.dirty_cfg = true;
+                adblock::APPLY_NOW.store(true, Ordering::Relaxed);
+            }
+            (e.cfg.adblock.clone(), e.elevated, e.sim)
+        };
+        let force = adblock::REFRESH_NOW.swap(false, Ordering::Relaxed);
+        let mut apply = adblock::APPLY_NOW.swap(false, Ordering::Relaxed) || first || (retry_at != 0 && now >= retry_at);
+        if !sim && cfg.on && (force || now >= last_refresh + 6 * 3600 * 1000) {
+            last_refresh = now;
+            let (errs, changed) = adblock::refresh(&cfg, force);
+            for (k, e) in &errs {
+                log(&format!("adblock {k}: {e}"));
+            }
+            lock(&eng).adblock_applied.per.iter_mut().for_each(|p| p.3.clear());
+            if changed || force {
+                apply = true;
+            }
+            let mut e = lock(&eng);
+            for (k, err) in errs {
+                if let Some(p) = e.adblock_applied.per.iter_mut().find(|p| p.0 == k) {
+                    p.3 = err;
+                } else {
+                    e.adblock_applied.per.push((k, 0, 0, err));
+                }
+            }
+        }
+        if apply && !sim {
+            first = false;
+            let active = cfg.on && cfg.paused_until <= now;
+            let (names, capped, per) = if active { adblock::build(&cfg) } else { (Vec::new(), false, Vec::new()) };
+            // Without administrator rights nothing is written; an existing section stays as it is.
+            let res = if elevated { adblock::write(&names) } else if active { Err("Needs administrator rights: use \"Restart as administrator\" at the top.".into()) } else { Ok(()) };
+            let res = match res {
+                Err(e) if elevated => {
+                    retry_at = now + retry_gap;
+                    retry_gap = (retry_gap * 2).min(60_000);
+                    log(&format!("adblock: {e}; trying again in {} s", (retry_at - now) / 1000));
+                    Err(format!("{e}. Kestryl tries again by itself."))
+                }
+                r => {
+                    retry_at = 0;
+                    retry_gap = 5_000;
+                    r
+                }
+            };
+            let set: HashSet<String> = if res.is_ok() { names.iter().cloned().collect() } else { lock(&eng).adblock.as_ref().clone() };
+            let mut e = lock(&eng);
+            let errs: Vec<(String, String)> = e.adblock_applied.per.iter().filter(|p| !p.3.is_empty() && p.3 != "not downloaded yet").map(|p| (p.0.clone(), p.3.clone())).collect();
+            e.adblock_names = set.len();
+            e.adblock = Arc::new(set);
+            let mut per = per;
+            for (k, err) in errs {
+                if let Some(p) = per.iter_mut().find(|p| p.0 == k) {
+                    p.3 = err;
+                }
+            }
+            e.adblock_applied = adblock::Applied { t: now, names: names.len(), capped, err: res.err().unwrap_or_default(), per };
+        }
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(500));
+            if adblock::APPLY_NOW.load(Ordering::Relaxed) || adblock::REFRESH_NOW.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ ask before connecting / only one program
+
+#[tauri::command]
+fn ask_state(st: State<AppState>) -> Value {
+    let e = lock(&st.eng);
+    let allowed: Vec<Value> = e
+        .cfg
+        .ask
+        .allowed
+        .iter()
+        .map(|k| json!({ "exe": k, "name": k.rsplit('\\').next().unwrap_or(k), "exists": std::path::Path::new(k).exists(), "windows": k.starts_with(&windows_dir().display().to_string().to_lowercase()) }))
+        .collect();
+    json!({ "on": e.cfg.ask.on, "allowed": allowed, "pending": e.ask_pending, "elevated": e.elevated, "plan": format!("{:?}", wfp::current()).split([' ', '{']).next().unwrap_or("") })
+}
+
+#[tauri::command]
+fn ask_set(st: State<AppState>, on: bool) -> Res<String> {
+    need_admin(&st.eng)?;
+    let mut e = lock(&st.eng);
+    if on {
+        let n = e.ask_start();
+        Ok(format!("Ask before connecting is on. {n} programs Kestryl has already seen are allowed; any other program is held back until you answer its pop-up."))
+    } else {
+        e.cfg.ask.on = false;
+        e.ask_pending.clear();
+        e.dirty_cfg = true;
+        e.wfp_dirty = true;
+        Ok("Ask before connecting is off: programs connect without asking again.".into())
+    }
+}
+
+#[tauri::command]
+fn ask_answer(st: State<AppState>, exe: String, allow: bool) -> Res<String> {
+    let msg = lock(&st.eng).ask_answer(&exe, allow);
+    save_cfg_now(&st.eng);
+    Ok(msg)
+}
+
+/// Takes a program off the allow list (it is asked about again next time).
+#[tauri::command]
+fn ask_remove(st: State<AppState>, exe: String) -> Res<String> {
+    let mut e = lock(&st.eng);
+    let k = exe.to_lowercase();
+    e.cfg.ask.allowed.retain(|a| *a != k);
+    e.dirty_cfg = true;
+    e.wfp_dirty = true;
+    Ok(String::new())
+}
+
+#[tauri::command]
+async fn only_start(st: State<'_, AppState>, exe: String, minutes: u64, folder: bool) -> Res<String> {
+    need_admin(&st.eng)?;
+    let p = std::path::Path::new(&exe);
+    if !p.is_file() || !exe.to_lowercase().ends_with(".exe") {
+        return Err("Choose a program (.exe) that exists on this PC.".into());
+    }
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
+    if folder && (dir.len() < 4 || in_windows_dir(&dir)) {
+        return Err("The program's folder is the Windows folder or a drive; choose without \"its folder\".".into());
+    }
+    let now = now_ms();
+    let o = engine::OnlyApp { name: name.clone(), apps: vec![exe.clone()], dirs: if folder { vec![dir] } else { vec![] }, start: now, until: if minutes == 0 { 0 } else { now + minutes.min(24 * 60) * 60_000 } };
+    let plan = wfp::Plan::Only { apps: o.apps.clone(), dirs: o.dirs.clone() };
+    bg(move || wfp::set(&plan, held_tx())).await?;
+    // Filters only stop new connections: close the others' open ones.
+    let keep: HashSet<u32> = {
+        let mut e = lock(&st.eng);
+        e.only = Some(o);
+        let k = exe.to_lowercase();
+        let d = if folder { p.parent().map(|d| d.display().to_string().to_lowercase() + "\\") } else { None };
+        e.procs.values().filter(|x| !x.exited && (x.exe_key() == k || d.as_ref().is_some_and(|d| x.exe_key().starts_with(d.as_str())))).map(|x| x.pid).collect()
+    };
+    let n = bg(move || Ok(firewall::drop_tcp_except(&keep))).await?;
+    Ok(format!("Only {name}{} can go online now{}. Closed {n} open connection(s) of other programs. Press End in the red bar to undo; quitting Kestryl undoes it too.", if folder { " and the programs in its folder" } else { "" }, if minutes == 0 { String::new() } else { format!(", for {minutes} minutes") }))
+}
+
+#[tauri::command]
+async fn only_stop(st: State<'_, AppState>) -> Res<String> {
+    let plan = {
+        let mut e = lock(&st.eng);
+        e.only = None;
+        e.wfp_plan()
+    };
+    bg(move || wfp::set(&plan, held_tx())).await?;
+    Ok("Every program can go online again. Apps whose connections were cut retry on their own and may need a moment; reload a web page to reconnect it right away.".into())
+}
+
+fn in_windows_dir(p: &str) -> bool {
+    p.to_lowercase().starts_with(&windows_dir().display().to_string().to_lowercase())
+}
+
+static HELD_TX: std::sync::OnceLock<std::sync::mpsc::Sender<wfp::Blocked>> = std::sync::OnceLock::new();
+
+fn held_tx() -> Option<std::sync::mpsc::Sender<wfp::Blocked>> {
+    HELD_TX.get().cloned()
+}
+
+// ------------------------------------------------------------------ profiles and timed blocks
+
+#[tauri::command]
+fn profile_add(st: State<AppState>, name: String) -> Res<String> {
+    let name = name.trim().chars().take(30).collect::<String>();
+    if name.is_empty() {
+        return Err("Give the profile a name, like Gaming or Public Wi-Fi.".into());
+    }
+    let mut e = lock(&st.eng);
+    if e.cfg.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+        return Err(format!("There is a profile called {name} already."));
+    }
+    if e.cfg.profiles.len() >= 12 {
+        return Err("12 profiles at most.".into());
+    }
+    e.cfg.profiles.push(config::Profile { name: name.clone(), rules: vec![] });
+    e.dirty_cfg = true;
+    Ok(format!("Profile {name} added. Put blocks in it with the Profile menu next to each block."))
+}
+
+#[tauri::command]
+async fn profile_remove(st: State<'_, AppState>, name: String) -> Res<String> {
+    let ids = {
+        let mut e = lock(&st.eng);
+        let ids: Vec<String> = e.cfg.profiles.iter().find(|p| p.name == name).map(|p| p.rules.clone()).unwrap_or_default();
+        e.cfg.profiles.retain(|p| p.name != name);
+        if e.cfg.profile == name {
+            e.cfg.profile.clear();
+        }
+        e.dirty_cfg = true;
+        ids
+    };
+    // Its blocks stay, and apply all the time again.
+    if !ids.is_empty() && lock(&st.eng).elevated {
+        bg(move || firewall::set_enabled(&ids, true)).await?;
+    }
+    Ok(format!("Profile {name} removed; its blocks now apply all the time."))
+}
+
+/// Switches to a profile ("" = none).
+#[tauri::command]
+async fn profile_set(st: State<'_, AppState>, name: String) -> Res<String> {
+    need_admin(&st.eng)?;
+    let (on, off) = {
+        let mut e = lock(&st.eng);
+        if !name.is_empty() && !e.cfg.profiles.iter().any(|p| p.name == name) {
+            return Err("That profile is gone.".into());
+        }
+        e.cfg.profile = name.clone();
+        e.dirty_cfg = true;
+        e.profile_rules()
+    };
+    let (n_on, n_off) = (on.len(), off.len());
+    bg(move || {
+        firewall::set_enabled(&off, false)?;
+        firewall::set_enabled(&on, true)
+    })
+    .await?;
+    save_cfg_now(&st.eng);
+    Ok(if name.is_empty() { format!("No profile on. {n_off} profile block(s) paused.") } else { format!("Profile {name} is on: {n_on} block(s) on, {n_off} block(s) of other profiles paused.") })
+}
+
+/// Puts a rule in a profile ("" = in none: always on).
+#[tauri::command]
+async fn profile_assign(st: State<'_, AppState>, id: String, profile: String) -> Res<String> {
+    need_admin(&st.eng)?;
+    if !firewall::is_own_rule(&id) {
+        return Err("Only Kestryl's own blocks can go in a profile.".into());
+    }
+    let on = {
+        let mut e = lock(&st.eng);
+        for p in e.cfg.profiles.iter_mut() {
+            p.rules.retain(|r| *r != id);
+        }
+        if !profile.is_empty() {
+            let Some(p) = e.cfg.profiles.iter_mut().find(|p| p.name == profile) else { return Err("That profile is gone.".into()) };
+            p.rules.push(id.clone());
+        }
+        e.dirty_cfg = true;
+        profile.is_empty() || e.cfg.profile == profile
+    };
+    save_cfg_now(&st.eng);
+    let ids = vec![id];
+    bg(move || firewall::set_enabled(&ids, on)).await?;
+    Ok(String::new())
+}
+
+/// A block's time limit: removed by itself after `minutes` (None or 0: kept until removed).
+#[tauri::command]
+fn rule_expiry(st: State<AppState>, id: String, minutes: Option<u64>) -> Res<String> {
+    if !firewall::is_own_rule(&id) {
+        return Err("Only Kestryl's own blocks can have a time limit.".into());
+    }
+    let mut e = lock(&st.eng);
+    match minutes.filter(|m| *m > 0) {
+        Some(m) => {
+            e.cfg.expiry.insert(id, now_ms() + m * 60_000);
+        }
+        None => {
+            e.cfg.expiry.remove(&id);
+        }
+    }
+    e.dirty_cfg = true;
+    drop(e);
+    save_cfg_now(&st.eng);
+    Ok(String::new())
+}
+
+// ------------------------------------------------------------------ data use
+
+#[tauri::command]
+fn usage_view(st: State<AppState>, start: Option<String>) -> Value {
+    let e = lock(&st.eng);
+    let mut v = e.usage.view(start.as_deref(), &e.cfg.limits, &e.blocked_apps);
+    v["day"] = json!(e.cfg.usage_day);
+    v["now"] = json!(now_ms());
+    v
+}
+
+/// Sets (bytes > 0) or removes a limit; key "" = all programs together.
+#[tauri::command]
+fn usage_limit(st: State<AppState>, key: String, name: String, bytes: u64, block: bool) -> Res<String> {
+    let mut e = lock(&st.eng);
+    e.cfg.limits.retain(|l| l.key != key);
+    if bytes > 0 {
+        if bytes < MB {
+            return Err("A limit needs to be at least 1 MB.".into());
+        }
+        e.cfg.limits.push(usage::Limit { key: key.clone(), name, bytes, block: block && !key.is_empty() });
+    }
+    e.dirty_cfg = true;
+    Ok(if bytes > 0 { "Limit saved.".into() } else { "Limit removed.".into() })
+}
+
+/// The day of the month the data plan renews; the current period is counted again from history.
+#[tauri::command]
+fn usage_day(st: State<AppState>, day: u32) -> Res<String> {
+    let day = day.clamp(1, 28);
+    let mut e = lock(&st.eng);
+    if e.cfg.usage_day == day {
+        return Ok(String::new());
+    }
+    e.cfg.usage_day = day;
+    e.dirty_cfg = true;
+    let (today, _) = local_day_hour();
+    let mut days: Vec<history::Day> = e.done_days.clone();
+    days.push(e.today.clone());
+    if !e.sim {
+        for n in 1..=31i64 {
+            if let Some(d) = day_number(&today).map(|t| day_string(t - n)).and_then(|d| history::load(&d)) {
+                days.push(d);
+            }
+        }
+    }
+    e.usage.backfill(&today, day, &days);
+    e.usage_dirty = true;
+    Ok(format!("Periods now start on day {day} of each month. This period was counted again from the daily history."))
+}
+
+// ------------------------------------------------------------------ devices on the network
+
+#[tauri::command]
+fn devices_view(st: State<AppState>) -> Value {
+    let mut v = devices::view(now_ms());
+    v["alerts"] = json!(lock(&st.eng).cfg.device_alerts);
+    v
+}
+
+#[tauri::command]
+fn devices_scan(st: State<AppState>) -> Res<String> {
+    if lock(&st.eng).sim {
+        devices::simulate(now_ms()); // the demo never scans the real network
+        return Ok(String::new());
+    }
+    if !devices::begin() {
+        return Ok(String::new());
+    }
+    let eng = st.eng.clone();
+    std::thread::spawn(move || {
+        let nets = devices::local_nets(&lock(&eng).adapters);
+        match devices::scan(&nets, &devices::set_stage) {
+            Ok((key, subnet, gw, devs)) => {
+                let new = devices::merge(&key, &subnet, &gw, devs, now_ms());
+                devices::finish(None);
+                device_notes(&eng, new);
+            }
+            Err(err) => devices::finish(Some(err)),
+        }
+    });
+    Ok(String::new())
+}
+
+fn device_notes(eng: &Shared, new: Vec<devices::Device>) {
+    let mut e = lock(eng);
+    if !e.cfg.device_alerts || e.sim {
+        return;
+    }
+    let now = now_ms();
+    for d in new {
+        let what = d.names.first().cloned().unwrap_or_else(|| if d.vendor.is_empty() { if d.random_mac { "A phone or tablet (private address)".into() } else { "An unknown device".into() } } else { format!("A {} device", d.vendor) });
+        e.raise_sys(
+            now,
+            detect::Finding {
+                rule: "new_device",
+                sev: 1,
+                title: format!("New device on your network: {what} ({})", d.ip),
+                why: format!("{what} at {} ({}) joined this network for the first time since Kestryl started watching it. A new phone, TV or guest is normal. If you don't know it and this is your home network, change your Wi-Fi password.", d.ip, if d.mac.is_empty() { "no hardware address" } else { &d.mac }),
+                group: format!("dev|{}", d.mac),
+            },
+            "Your network",
+        );
+    }
+}
+
+#[tauri::command]
+fn device_rename(mac: String, name: String) -> Res<String> {
+    devices::rename(&mac, &name).map(|_| String::new())
+}
+
+#[tauri::command]
+fn device_forget(mac: String) -> Res<String> {
+    devices::forget(&mac);
+    Ok("Removed from the list. It shows up again (as new) when it is seen next time.".into())
+}
+
+#[tauri::command]
+fn set_device_alerts(st: State<AppState>, on: bool) -> Res<String> {
+    let mut e = lock(&st.eng);
+    e.cfg.device_alerts = on;
+    e.dirty_cfg = true;
+    Ok(String::new())
+}
+
+/// Every 5 minutes, without sending anything: devices seen for the first time in Windows'
+/// neighbour table.
+fn devices_loop(eng: Shared) {
+    std::thread::sleep(Duration::from_secs(90));
+    loop {
+        let (on, sim, nets) = {
+            let e = lock(&eng);
+            (e.cfg.device_alerts, e.sim, devices::local_nets(&e.adapters))
+        };
+        if on && !sim {
+            let new = devices::passive(&nets, now_ms());
+            device_notes(&eng, new);
+        }
+        std::thread::sleep(Duration::from_secs(300));
+    }
+}
+
+// ------------------------------------------------------------------ dashboard in a browser
+
+#[tauri::command]
+fn web_state(st: State<AppState>) -> Value {
+    let e = lock(&st.eng);
+    let nets = devices::local_nets(&e.adapters);
+    let c = &e.cfg.web;
+    json!({ "on": c.on, "port": c.port, "lan": c.lan, "running": web::running().map(|r| r.0), "links": web::links(c, &nets),
+            "err": web::LAST_ERR.lock().map(|s| s.clone()).unwrap_or_default(), "elevated": e.elevated })
+}
+
+#[tauri::command]
+async fn web_set(st: State<'_, AppState>, on: bool, port: u16, lan: bool) -> Res<String> {
+    if lan && on {
+        need_admin(&st.eng)?; // the firewall rule
+    }
+    let cfg = {
+        let e = lock(&st.eng);
+        let mut c = e.cfg.web.clone();
+        c.on = on;
+        c.port = port;
+        c.lan = lan;
+        if c.token.is_empty() {
+            c.token = web::new_token();
+        }
+        c
+    };
+    web::apply(&cfg, &st.eng)?;
+    {
+        let mut e = lock(&st.eng);
+        e.cfg.web = cfg.clone();
+        e.dirty_cfg = true;
+    }
+    let rule = if cfg.on && cfg.lan { Some(cfg.port) } else { None };
+    if lock(&st.eng).elevated {
+        bg(move || firewall::web_rule(rule)).await?;
+        lock(&st.eng).fw_forget(firewall::WEB_RULE);
+    }
+    Ok(if !cfg.on { "The dashboard is off.".into() } else if cfg.lan { format!("The dashboard is on, port {}, for this PC and your local network.", cfg.port) } else { format!("The dashboard is on, port {}, for this PC only.", cfg.port) })
+}
+
+/// A new secret key: links given out before stop working.
+#[tauri::command]
+fn web_new_key(st: State<AppState>) -> Res<String> {
+    let cfg = {
+        let mut e = lock(&st.eng);
+        e.cfg.web.token = web::new_token();
+        e.dirty_cfg = true;
+        e.cfg.web.clone()
+    };
+    web::apply(&cfg, &st.eng)?;
+    Ok("New link made. Old links no longer open the dashboard.".into())
+}
+
+/// Opens the dashboard on this PC in the default browser.
+#[tauri::command]
+fn web_open(st: State<AppState>) -> Res<()> {
+    let (c, running) = {
+        let e = lock(&st.eng);
+        (e.cfg.web.clone(), web::running())
+    };
+    if running.is_none() {
+        return Err("Switch the dashboard on first.".into());
+    }
+    // explorer.exe opens it in the default browser, not elevated like Kestryl. It cannot take
+    // a "?k=" link (it opened a folder), so the key goes in the path.
+    let url = web::open_link(&c);
+    let mut cmd = std::process::Command::new(windows_dir().join("explorer.exe"));
+    cmd.arg(url);
+    own_spawn(&mut cmd).map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------------------ review, issues
+
+/// "Programs to review once": mark as seen (or not). A changed file comes back.
+#[tauri::command]
+fn review_seen(st: State<AppState>, keys: Vec<String>, on: bool) -> Res<String> {
+    let mut e = lock(&st.eng);
+    let n = keys.len();
+    for k in keys {
+        let k = k.to_lowercase();
+        if on {
+            let fp = e.review_fp(&k);
+            e.cfg.reviewed.insert(k, fp);
+        } else {
+            e.cfg.reviewed.remove(&k);
+        }
+    }
+    e.dirty_cfg = true;
+    Ok(if on && n > 1 { format!("{n} programs marked as seen.") } else { String::new() })
+}
+
+/// Fixed pages the UI may open in the browser (the page can never ask for any other address):
+/// "issues" = report a problem on GitHub, "abuse" = get a free abuse.ch Auth-Key.
+#[tauri::command]
+fn open_link(which: String) -> Res<()> {
+    let url = match which.as_str() {
+        "issues" => format!("https://github.com/{}/issues/new/choose", update::REPO),
+        "abuse" => "https://auth.abuse.ch/".to_string(),
+        _ => return Err("Unknown page.".into()),
+    };
+    let mut cmd = std::process::Command::new(windows_dir().join("explorer.exe"));
+    cmd.arg(url);
+    own_spawn(&mut cmd).map_err(|e| e.to_string())
+}
+
 // ------------------------------------------------------------------ pop-up
 
 #[tauri::command]
@@ -1123,6 +1833,8 @@ async fn toast_action(app: AppHandle, st: State<'_, AppState>, id: u64, action: 
         a.clone()
     };
     match action.as_str() {
+        "allow" | "deny" if a.rule == "ask_connect" => Ok(lock(&st.eng).ask_answer(&a.exe, action == "allow")),
+        "block" if a.rule == "ask_connect" => Ok(lock(&st.eng).ask_answer(&a.exe, false)),
         "block" => do_block_app(st.eng.clone(), a.exe, Some(a.pid)).await,
         "details" => {
             show_main(&app);
@@ -1137,7 +1849,11 @@ fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
+        // Opened from the tray, Windows often refuses the focus (it protects the window the
+        // user was in) and leaves Kestryl behind others; on top for a moment brings it forward.
+        let _ = w.set_always_on_top(true);
         let _ = w.set_focus();
+        let _ = w.set_always_on_top(false);
     }
 }
 
@@ -1242,6 +1958,49 @@ fn health_check(eng: &Shared, traffic: u64, events_before: &mut u64, minute: boo
     }
 }
 
+/// Firewall work queued by the engine: timed blocks ending, data-limit and ask-prompt blocks.
+fn run_fw_tasks(eng: &Shared, tasks: Vec<engine::FwTask>) {
+    let mut changed = false;
+    for t in tasks {
+        match t {
+            engine::FwTask::Remove(id) => match firewall::remove(&id) {
+                Ok(()) => {
+                    log(&format!("time is up: removed {id}"));
+                    lock(eng).rule_removed(&id);
+                    changed = true;
+                }
+                Err(err) => log(&format!("could not remove {id}: {err}")),
+            },
+            engine::FwTask::Block { exe, until, why } => match firewall::block_app(&exe) {
+                Ok(_) => {
+                    let id = firewall::rule_id("app", &exe);
+                    let pids = {
+                        let mut e = lock(eng);
+                        if until > 0 {
+                            e.cfg.expiry.insert(id.clone(), until);
+                        }
+                        e.blocked_apps.insert(exe.to_lowercase(), id);
+                        e.dirty_cfg = true;
+                        e.pids_of(&exe)
+                    };
+                    for p in pids {
+                        firewall::drop_tcp(Some(p), None);
+                    }
+                    save_cfg_now(eng);
+                    log(&format!("blocked {exe} ({why})"));
+                    changed = true;
+                }
+                Err(err) => log(&format!("could not block {exe} ({why}): {err}")),
+            },
+        }
+    }
+    if changed {
+        if let Ok(v) = firewall::list() {
+            lock(eng).set_blocks(&v);
+        }
+    }
+}
+
 static AUDIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// The security check (antivirus, firewall, certificates, startup, ...), then alerts for changes.
@@ -1278,6 +2037,18 @@ fn firewall_start(eng: &Shared) {
         Ok(v) => lock(eng).set_blocks(&v),
         Err(err) => log(&format!("reading firewall rules failed: {err}")),
     }
+    if is_elevated() {
+        // Block profiles: rules of profiles that are off stay off (and the others on).
+        let (on, off) = lock(eng).profile_rules();
+        if let Err(err) = firewall::set_enabled(&off, false).and_then(|_| firewall::set_enabled(&on, true)) {
+            log(&format!("block profiles: {err}"));
+        }
+        // Ask before connecting survives a restart (its filters ended with the last run).
+        let mut e = lock(eng);
+        if e.cfg.ask.on {
+            e.wfp_dirty = true;
+        }
+    }
 }
 
 /// The full check every 15 minutes, and within a minute of a change to a startup place.
@@ -1313,7 +2084,10 @@ fn intel_loop(eng: Shared) {
             let fresh = intel::build(!key.is_empty(), &errs);
             lock(&eng).set_intel(Arc::new(fresh));
         }
-        for _ in 0..1800 {
+        // A download that broke off or could not connect (a big ThreatFox answer on a flaky line,
+        // the PC just woke up) is tried again in 3 minutes instead of 30.
+        let flaky = errs.values().any(|e| e.contains("broke off") || e.contains("could not reach"));
+        for _ in 0..(if flaky { 180 } else { 1800 }) {
             std::thread::sleep(Duration::from_secs(1));
             if intel::REFRESH_NOW.load(Ordering::Relaxed) {
                 break;
@@ -1409,8 +2183,11 @@ fn scan_loop(eng: Shared) {
             std::thread::sleep(Duration::from_secs(2));
             continue;
         };
-        let sim = lock(&eng).sim;
-        let r = if sim { scan::demo(&p) } else { scan::run(&p) };
+        let (sim, skip) = {
+            let e = lock(&eng);
+            (e.sim, e.defender_skip())
+        };
+        let r = if sim { scan::demo(&p) } else { scan::run(&p, skip.as_deref()) };
         lock(&eng).on_scan(now_ms(), &p, r);
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -1478,6 +2255,20 @@ fn tick_loop(app: AppHandle, eng: Shared) {
                 .into_iter()
                 .filter_map(|d| e.cfg.domain_blocks.iter().find(|b| b.domain == d).map(|b| (b.id.clone(), b.domain.clone(), b.ips.clone())))
                 .collect();
+            // Only one program online / ask before connecting: filters set outside the lock.
+            if std::mem::take(&mut e.wfp_dirty) && e.elevated && !e.sim {
+                let plan = e.wfp_plan();
+                std::thread::spawn(move || {
+                    if let Err(err) = wfp::set(&plan, held_tx()) {
+                        log(&format!("filters: {err}"));
+                    }
+                });
+            }
+            let tasks = std::mem::take(&mut e.fw_tasks);
+            if !tasks.is_empty() && e.elevated && !e.sim {
+                let e2 = eng.clone();
+                std::thread::spawn(move || run_fw_tasks(&e2, tasks));
+            }
             let drops = std::mem::take(&mut e.drops);
             if !drops.is_empty() {
                 std::thread::spawn(move || {
@@ -1496,7 +2287,7 @@ fn tick_loop(app: AppHandle, eng: Shared) {
                 fmt_bytes(down),
                 if unread > 0 { format!(", {unread} new alert(s)") } else { String::new() }
             );
-            let save = n % 5 == 0 && (e.dirty_alerts || e.dirty_cfg || e.away_dirty);
+            let save = n % 5 == 0 && (e.dirty_alerts || e.dirty_cfg || e.away_dirty || (n % 60 == 0 && e.usage_dirty));
             if save {
                 e.dirty_alerts = false;
                 e.dirty_cfg = false;
@@ -1562,7 +2353,8 @@ pub fn run() {
     // runs, and WEBVIEW2_BROWSER_EXECUTABLE_FOLDER would start that program's "browser" as
     // administrator (WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS could open a remote-control port).
     // Done first, before any other thread exists.
-    if is_elevated() {
+    // A build with the "qa" feature (never released) keeps them, for testing as administrator.
+    if is_elevated() && !cfg!(feature = "qa") {
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_") {
                 std::env::remove_var(&k);
@@ -1571,6 +2363,11 @@ pub fn run() {
     }
     let args: Vec<String> = std::env::args().collect();
     let has = |f: &str| args.iter().any(|a| a == f);
+    // The uninstaller: Kestryl's ad-blocking lines out of the hosts file, nothing else.
+    if has("--cleanup") {
+        adblock::cleanup();
+        return;
+    }
     let hidden = has("--hidden");
     let simulate = has("--simulate");
     if has("--restarted") {
@@ -1583,6 +2380,7 @@ pub fn run() {
     let mut engine = Engine::new(cfg, config::load_alerts());
     engine.elevated = is_elevated();
     engine.sim = simulate;
+    devices::NO_SAVE.store(simulate, Ordering::Relaxed);
     engine.home = geo::home_for(&engine.cfg.home_country);
     if !simulate {
         if let Some(d) = history::load(&engine.today.day) {
@@ -1590,6 +2388,21 @@ pub fn run() {
         }
         history::prune(&engine.today.day);
         engine.away_reports = away::load().into_iter().collect();
+        // Data use: the saved periods, or (first run of this version) this period from history.
+        let (today, _) = local_day_hour();
+        match usage::load() {
+            Some(u) => engine.usage = u,
+            None => {
+                let mut days = vec![engine.today.clone()];
+                for n in 1..=31i64 {
+                    if let Some(d) = day_number(&today).map(|t| day_string(t - n)).and_then(|d| history::load(&d)) {
+                        days.push(d);
+                    }
+                }
+                engine.usage.backfill(&today, engine.cfg.usage_day, &days);
+                engine.usage_dirty = true;
+            }
+        }
     }
     let eng: Shared = Arc::new(Mutex::new(engine));
     if fresh {
@@ -1676,7 +2489,39 @@ pub fn run() {
             decrypt_start,
             decrypt_stop,
             decrypt_entries,
-            decrypt_clear
+            decrypt_clear,
+            adblock_state,
+            adblock_set,
+            adblock_list,
+            adblock_custom,
+            adblock_name,
+            adblock_pause,
+            adblock_refresh,
+            ask_state,
+            ask_set,
+            ask_answer,
+            ask_remove,
+            only_start,
+            only_stop,
+            profile_add,
+            profile_remove,
+            profile_set,
+            profile_assign,
+            rule_expiry,
+            usage_view,
+            usage_limit,
+            usage_day,
+            devices_view,
+            devices_scan,
+            device_rename,
+            device_forget,
+            set_device_alerts,
+            web_state,
+            web_set,
+            web_new_key,
+            web_open,
+            review_seen,
+            open_link
         ])
         .setup(move |app| {
             let eng = eng_setup;
@@ -1688,6 +2533,14 @@ pub fn run() {
             if let Some(d) = &webdir {
                 main = main.data_directory(d.clone());
                 toast = toast.data_directory(d.clone());
+            }
+            // Test builds only (the "qa" feature, never released): a remote-control port, since
+            // WebView2 ignores WEBVIEW2_* settings when Kestryl runs as administrator.
+            #[cfg(feature = "qa")]
+            {
+                const QA: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port=9333";
+                main = main.additional_browser_args(QA);
+                toast = toast.additional_browser_args(QA);
             }
             let main = main
                 .title(if simulate { "Kestryl (simulation)" } else { "Kestryl" })
@@ -1854,6 +2707,31 @@ pub fn run() {
             }
             let e = eng.clone();
             std::thread::spawn(move || geo_loop(e));
+            if !simulate {
+                let e = eng.clone();
+                std::thread::spawn(move || adblock_loop(e));
+                let e = eng.clone();
+                std::thread::spawn(move || devices_loop(e));
+                // Programs held back by "ask before connecting".
+                let (htx, hrx) = std::sync::mpsc::channel::<wfp::Blocked>();
+                let _ = HELD_TX.set(htx);
+                let e = eng.clone();
+                std::thread::spawn(move || {
+                    while let Ok(b) = hrx.recv() {
+                        if !b.inbound {
+                            lock(&e).on_held(now_ms(), &b.app, &b.remote, b.port);
+                        }
+                    }
+                });
+                // The dashboard, if it was on.
+                let wc = lock(&eng).cfg.web.clone();
+                if wc.on {
+                    if let Err(err) = web::apply(&wc, &eng) {
+                        log(&format!("dashboard: {err}"));
+                        *web::LAST_ERR.lock().unwrap_or_else(|p| p.into_inner()) = err;
+                    }
+                }
+            }
             let e = eng.clone();
             std::thread::spawn(move || collect::sig_loop(e, rx));
             let e = eng.clone();

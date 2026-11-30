@@ -1,6 +1,6 @@
 [package]
 name = "kestryl"
-version = "1.8.6"
+version = "1.9.1"
 description = "Kestryl: network security monitor for Windows"
 edition = "2021"
 
@@ -36,7 +36,11 @@ tauri-plugin-updater = "2"
 
 [target."cfg(windows)".dependencies]
 winreg = "0.55"
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_NetworkManagement_IpHelper", "Win32_System_Diagnostics_Etw", "Win32_System_Services", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_Globalization", "Win32_System_StationsAndDesktops", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Networking_WinInet", "Win32_System_Threading", "Win32_Security"] }
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_NetworkManagement_IpHelper", "Win32_System_Diagnostics_Etw", "Win32_System_Services", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_Globalization", "Win32_System_StationsAndDesktops", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Networking_WinInet", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Rpc", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis"] }
+
+[features]
+# Test builds only: keeps WEBVIEW2_* settings when running as administrator (remote control for tests).
+qa = []
 
 [profile.release]
 opt-level = 2

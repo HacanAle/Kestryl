@@ -2,6 +2,50 @@
 
 All notable changes to Kestryl are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.1] - 2026-11-30
+
+### New
+- **Ad and tracker blocking.** A new **Ad blocking** page: pick lists of ad, tracking and malware servers (OISD Small and Peter Lowe's list are recommended and on by default; EasyPrivacy, 1Hosts Lite, StevenBlack, HaGeZi Light and the AdGuard DNS filter are there to add), add your own list addresses, and always block or never block single names. Kestryl writes the names into a section of its own in Windows' hosts file, so they are blocked for every program and keep working while Kestryl is closed. Pause for 10 minutes or an hour, see what was blocked today and let a name through in one click. Names Windows, Microsoft Defender and Kestryl need are never written. Turning it off, or uninstalling Kestryl, removes the section; your own lines in the hosts file are never touched.
+- **Ask before connecting** (Settings). When it is on, a program Kestryl has not seen online before is held back and a pop-up asks whether it may go online: **Allow** adds it to the list, **Block** makes a Windows Firewall rule. Programs already seen and everything in the Windows folder keep working. It works while Kestryl runs and can never leave the PC offline.
+- **Only one program online** (Blocking tab, Advanced view). For 15 minutes, an hour, 4 hours or until you end it, only the program you choose (and optionally the programs in its folder) can use the network; everything else is cut off and its open connections are closed. A red bar with **End now** shows while it runs; it also ends when Kestryl quits or crashes.
+- **Data use** page: internet data per program per month, or per billing period starting on the day your plan renews, for the last 13 periods. Set a limit per program or for all programs together: a note at 80 %, an alert at 100 %, and optionally a block that lifts by itself when the next period starts.
+- **Devices** page: every phone, computer, TV, printer and smart device on your network, with names (from your router, Windows/NAS names, Bonjour/mDNS and UPnP), maker, model, the services it announces, and a guess of what it is. Rename devices, and get a note when a new device joins your network (also between scans, from Windows' own list of nearby devices).
+- **Block profiles and blocks with an end.** Put blocks in profiles (like *Gaming* or *Public Wi-Fi*) and switch a profile on with one click; blocks in no profile always apply. Any block can end by itself after an hour, 8 hours, a day, 7 or 30 days.
+- **Dashboard in a browser** (Settings): a read-only page on a port you choose, for this PC or (if you allow it) other devices on your network, behind a secret link. Nothing can be changed from it.
+- **Programs to review once** now has **Trust**, **Seen** and **Mark all as seen**. Only programs in Temp or Downloads, or with a broken signature, keep the card orange; unsigned programs alone are a note. A program whose file changes comes back to the list.
+- **Report an issue** button in Settings → Support Kestryl.
+- **Frost and Frost light themes** (Settings → Theme): frosted-glass cards with soft glows behind them and a blurred menu: Frost on a deep night-blue sky with an icy blue accent, Frost light on a pale sky with milky white glass.
+- **Sort any table** by clicking a column header (again for the other way): sizes, speeds, times, counts, addresses and names each sort as what they are, empty cells last, and the choice is kept. Places and Devices get a Sort menu.
+- **The dashboard in a browser is a full overview now**: key numbers, traffic per hour today and for the last 14 days, the Windows security checks, where data went (countries and companies), programs online, alerts by level, data use, biggest senders, protection switches and all devices, with sorting and filters. Light or dark, also on a phone.
+- **Places: filter and scroll** for the Countries and Companies lists. Type a country, company, site or program name; each list scrolls on its own.
+- **Activity: Internet, Local network or Everything.** The old *Internet only* checkbox is now a switch like the one on Connections: list the programs that used the internet, those that talked to devices on your network (printer, NAS, phone, router), or all of them.
+- **The demo shows every page.** `Kestryl.exe --simulate` now fills Data use, Devices and Ad blocking with made-up examples, and never scans your real network or touches the hosts file.
+
+### Changed
+- **More browsers are recognised**: Floorp, Pale Moon, Basilisk, SeaMonkey, Mullvad Browser, Naver Whale, Comodo Dragon, Iridium, Slimjet, Epic, Maxthon, Cent, 360, QQ, Sogou, UC, Supermium, Wavebox, DuckDuckGo, Avast/AVG/Norton/CCleaner Secure Browser and more; Yandex Browser and Cốc Cốc (both called browser.exe) in their own folders.
+- **A browser's name alone no longer lets a program read browser passwords and cookies.** A program called chrome.exe that is unsigned or runs from Temp or Downloads gets the full alert, as a password stealer posing as a browser would.
+- **Other antivirus programs are recognised** (Kaspersky, ESET, Bitdefender, Avast, AVG, Norton, McAfee, Malwarebytes, Sophos, Trend Micro, Avira and more): when signed by their maker and running from their own folder they are quiet like Microsoft Defender, their HTTPS-checking root certificate is a low note, and Kestryl no longer asks a switched-off Defender to scan (it checks the file's fingerprint only).
+- The abuse.ch Auth-Key setting says it is a free key and recommended, with a link to get one.
+- A ThreatFox download that breaks off is retried sooner.
+
+### Fixed
+- **Fewer antivirus false alarms.** VirusTotal showed two detections for the 1.9.1 test build (SentinelOne's machine-learning engine and Huorong "Backdoor/Meterpreter"). Nothing was wrong with what Kestryl does, but the exe carried text that reads like attack tools: the demo's made-up hidden PowerShell command, the words Kestryl looks for in suspicious start-up entries (download and decode commands), the names of the crypto-wallet addresses the clipboard guard knows, and a PowerShell script that added the Decrypt certificate to Windows' trusted roots. The word lists now live in the detection data that ships compressed inside the app (`ui/rules.json`), and the certificate is added and removed with Windows' own certificate functions instead of a script. A test keeps those words out of the program.
+- **"A program that closed too fast to identify opened SSH, cloud or FTP login keys" for Docker.** Docker's helpers (and other developer tools) open `.docker\config.json` and quit within a fraction of a second. Windows reports file opens and program starts separately, each about once a second, so the start often came after the file open, and Kestryl judged the open before it knew the program's name. It now waits a few seconds for the start, recognises Docker's helper and stays quiet. A program whose start never shows up is still reported.
+- **Open dashboard opened a folder instead of the browser.** Windows Explorer cannot take a link with `?k=` in it; the button now uses a link with the key in the path, which the dashboard accepts the same way.
+- **Programs took long to get back online after "Only one program online".** Windows' own internet check was cut off too, so Windows decided there was no internet and kept saying so after the end. The check is now let through (only Windows' Network List service, only to its test address over plain HTTP), and the end message says how to reconnect an app right away.
+- **Places: the sort menu and filter box sat on the card's top edge**, out of line with the list title. They are now centred on one line with even spacing, and line up with the list when they wrap.
+- **Pages no longer jump to the top when they refresh.** Status, Blocking, Settings, History, Places, Connections and DNS kept their scroll position only partly: an open "Show all" list or help note collapsed for a moment, the page shrank and the scroll snapped up. Open lists, help notes, what you are typing and the scroll position of every list now stay as they are, and a page does not refresh while you select text in it.
+- **Spacing at the bottom of some sections** (What Kestryl can and cannot see, Diagnostics, Decrypt step 1): the last line sat on the panel's edge.
+- **One more case of "powershell.exe opened SSH, cloud or FTP login keys, started by Kestryl.exe".** The 1.8.6 fix missed it when the reused process id's old start record was still remembered; Kestryl now also watches programs exit, and an old start record is never used for a newer program.
+- The Settings side menu marks the right section when you scroll to the bottom.
+- **The window stayed empty** (menu only, no page would open): a typo in the "Ask before connecting" text stopped the whole page script.
+- **Changing the day your data plan renews, and back, split the month in two** on the Data use page: the current period showed almost nothing and the rest sat in a second period with the same dates. A rebuilt period now replaces every period it overlaps.
+- **Opening Kestryl from the tray could stay on the loading screen** until its taskbar button was clicked: Windows often shows the window without giving it focus, and the opening animation waited for focus. It now starts as soon as the window is on screen, and the window comes to the front.
+- **A cleaner, more even layout**: every page has the same width and right edge (with or without a scroll bar), table text lines up with the cards around it, page titles are no longer repeated under the header, header descriptions are no longer cut off after a few words, Status tiles show their full names, the Connections table fits the window without scrolling sideways (encryption shows as a lock and TLS), Settings has a description like every page, and an unreadable list of nearby devices says so instead of showing a dash.
+- **The side menu fits the window**: rows get smaller on short screens, so Settings and Collapse menu stay in view without scrolling.
+- **Turning ad blocking off (or uninstalling) could leave the blocked names in the hosts file.** Windows' DNS Client reads the whole hosts file again whenever its folder changes, which takes minutes with a long list, and holds the file meanwhile. Every retry made a temporary file next to it, which started that over, so Kestryl never got through. Kestryl now leaves a busy file completely alone and writes it in one go as soon as it is free; the uninstaller waits up to about 4 minutes.
+- **Files a program only tried to open are no longer listed as opened.** Windows reports a file open when a program asks for the file, before it knows whether the file is there. Kestryl took every request as an open, so a program looking for a folder that does not exist on this PC (for example `C:\Users\<someone else>\Pictures`) was shown as having opened files from it. Kestryl now waits for Windows' answer and lists only files that were really opened; a file that could not be found, or that the program was not allowed to open, is left out.
+
 ## [1.8.6] - 2026-11-25
 
 ### Fixed
@@ -93,6 +137,10 @@ The first public release.
 - Setup installs per machine into Program Files.
 - Releases are built by GitHub Actions with SHA-256 checksums and build provenance attestations.
 
+[1.9.1]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.1
+[1.8.6]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.6
+[1.8.5]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.5
+[1.8.4]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.4
 [1.8.3]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.3
 [1.8.2]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.2
 [1.8.1]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.1

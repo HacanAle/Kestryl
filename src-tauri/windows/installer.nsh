@@ -17,3 +17,11 @@ SetFont "Segoe UI" 9
 
 ; Tauri's template sets the other version fields of Setup.exe; the company is missing there.
 VIAddVersionKey "CompanyName" "Kestryl"
+
+; Uninstall: Kestryl's ad and tracker blocking section out of the Windows hosts file (only the
+; lines between Kestryl's two marker lines; the user's own lines stay). Kestryl writes it again
+; at its next start if blocking is on, so an update that runs this keeps blocking.
+!macro NSIS_HOOK_PREUNINSTALL
+  IfFileExists "$INSTDIR\Kestryl.exe" 0 +2
+    ExecWait '"$INSTDIR\Kestryl.exe" --cleanup'
+!macroend

@@ -5,13 +5,13 @@ use crate::detect;
 use crate::engine::{lock, Listener, ProcInfo, Proto, Shared, SigInfo};
 use crate::history::Day;
 use crate::util::*;
-use ferrisetw::parser::Parser;
+use ferrisetw::parser::{Parser, Pointer};
 use ferrisetw::provider::{EventFilter, Provider};
 use ferrisetw::trace::{LoggingMode, TraceProperties};
 use ferrisetw::{EventRecord, SchemaLocator, UserTrace};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -62,8 +62,8 @@ fn start_session(eng: &Shared, with_procs: bool) -> Result<(), String> {
         let procs = Provider::by_guid(KERNEL_PROCESS)
             .any(0x10) // WINEVENT_KEYWORD_PROCESS
             .level(4)
-            .add_filter(EventFilter::ByEventIds(vec![1]))
-            .add_callback(move |r: &EventRecord, s: &SchemaLocator| on_proc_start(&e3, r, s))
+            .add_filter(EventFilter::ByEventIds(vec![1, 2]))
+            .add_callback(move |r: &EventRecord, s: &SchemaLocator| on_proc_event(&e3, r, s))
             .build();
         builder = builder.enable(procs);
     }
@@ -81,10 +81,12 @@ pub fn stop_etw() {
 pub fn start_files(eng: &Shared) -> Result<(), String> {
     let _ = ferrisetw::trace::stop_trace_by_name(FILE_SESSION);
     let e = eng.clone();
+    // Create (12) is logged when a program asks for a file, before Windows knows whether
+    // it exists; OperationEnd (24) carries the result. Only opens that worked are reported.
     let prov = Provider::by_guid(KERNEL_FILE)
-        .any(0x80) // KERNEL_FILE_KEYWORD_CREATE
+        .any(0x80 | 0x40) // KERNEL_FILE_KEYWORD_CREATE | KERNEL_FILE_KEYWORD_OP_END
         .level(4)
-        .add_filter(EventFilter::ByEventIds(vec![12]))
+        .add_filter(EventFilter::ByEventIds(vec![12, 24]))
         .add_callback(move |r: &EventRecord, s: &SchemaLocator| on_file(&e, r, s))
         .build();
     let props = TraceProperties {
@@ -225,25 +227,37 @@ fn on_dns(eng: &Shared, r: &EventRecord, s: &SchemaLocator) {
     lock(eng).on_dns(now_ms(), r.process_id(), &name, ips, status);
 }
 
-fn on_proc_start(eng: &Shared, r: &EventRecord, s: &SchemaLocator) {
+/// Process starts (event 1) and exits (event 2) from the kernel process trace.
+fn on_proc_event(eng: &Shared, r: &EventRecord, s: &SchemaLocator) {
+    let Ok(schema) = s.event_schema(r) else { return };
+    let p = Parser::create(r, &schema);
+    if r.event_id() == 2 {
+        if let Ok(pid) = p.try_parse::<u32>("ProcessID") {
+            lock(eng).on_proc_stop(now_ms(), pid);
+        }
+        return;
+    }
     if r.event_id() != 1 {
         return;
     }
-    let Ok(schema) = s.event_schema(r) else { return };
-    let p = Parser::create(r, &schema);
     let (Ok(pid), Ok(image)) = (p.try_parse::<u32>("ProcessID"), p.try_parse::<String>("ImageName")) else { return };
     let ppid: u32 = p.try_parse("ParentProcessID").unwrap_or(0);
     let exe = display_path(&image);
     lock(eng).on_proc_start(now_ms(), pid, ppid, exe);
 }
 
-/// Every file open on the PC passes through here; only the few that match a password,
-/// cookie, wallet, key or document pattern are handed to the engine.
 fn on_file(eng: &Shared, r: &EventRecord, s: &SchemaLocator) {
-    FILE_EVENTS.fetch_add(1, Ordering::Relaxed);
-    if r.event_id() != 12 {
-        return;
+    match r.event_id() {
+        12 => on_file_create(eng, r, s),
+        24 => on_file_end(eng, r, s),
+        _ => {}
     }
+}
+
+/// Every file open on the PC passes through here; only the few that match a password,
+/// cookie, wallet, key or document pattern wait for their result (see [`OpenWaits`]).
+fn on_file_create(eng: &Shared, r: &EventRecord, s: &SchemaLocator) {
+    FILE_EVENTS.fetch_add(1, Ordering::Relaxed);
     let Ok(schema) = s.event_schema(r) else { return };
     let p = Parser::create(r, &schema);
     let Ok(name) = p.try_parse::<String>("FileName") else { return };
@@ -251,10 +265,141 @@ fn on_file(eng: &Shared, r: &EventRecord, s: &SchemaLocator) {
     let secret = detect::secret_file(&lower);
     let doc = secret.is_none() && detect::user_doc(&lower);
     if secret.is_none() && !doc {
+        sweep_open_waits(eng);
         return;
     }
-    let path = display_path(&name);
-    lock(eng).on_file(now_ms(), r.process_id(), path, secret, doc);
+    let w = OpenWait { t: now_ms(), pid: r.process_id(), path: display_path(&name), secret, doc };
+    let left = match p.try_parse::<Pointer>("Irp") {
+        Ok(irp) => open_waits().start(*irp as u64, w),
+        Err(_) => Some(w),
+    };
+    if let Some(w) = left {
+        hand_late(eng, w);
+    }
+    sweep_open_waits(eng);
+}
+
+/// The result of a file operation. Nearly all are for files nobody waits on: one atomic
+/// load and out.
+fn on_file_end(eng: &Shared, r: &EventRecord, s: &SchemaLocator) {
+    if OPEN_WAITING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Ok(schema) = s.event_schema(r) else { return };
+    let p = Parser::create(r, &schema);
+    let Ok(irp) = p.try_parse::<Pointer>("Irp") else { return };
+    let Some(w) = open_waits().end(*irp as u64) else { return };
+    match p.try_parse::<u32>("Status") {
+        Ok(status) if open_worked(status) => {
+            OPEN_STATS[0].fetch_add(1, Ordering::Relaxed);
+            hand_file(eng, w)
+        }
+        Ok(_) => {
+            OPEN_STATS[1].fetch_add(1, Ordering::Relaxed); // not found, access denied, ...: nothing was opened
+        }
+        Err(_) => hand_late(eng, w),
+    }
+    sweep_open_waits(eng);
+}
+
+fn hand_file(eng: &Shared, w: OpenWait) {
+    lock(eng).on_file(w.t, w.pid, w.path, w.secret, w.doc);
+}
+
+/// Fallback when the result never came (or could not be read): at least the file must exist.
+fn hand_late(eng: &Shared, w: OpenWait) {
+    if std::path::Path::new(&w.path).exists() {
+        OPEN_STATS[2].fetch_add(1, Ordering::Relaxed);
+        hand_file(eng, w);
+    } else {
+        OPEN_STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Matched file opens by how they ended: [worked, failed, no result but the file exists,
+/// no result and no file]. Shown in Diagnostics.
+static OPEN_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub fn open_stats() -> [u64; 4] {
+    OPEN_STATS.each_ref().map(|a| a.load(Ordering::Relaxed))
+}
+
+/// Opens whose result is overdue. The two events can arrive out of order (ETW buffers
+/// per CPU), so a late one is checked against the disk instead of being dropped.
+fn sweep_open_waits(eng: &Shared) {
+    if OPEN_WAITING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let now = now_ms();
+    if now.saturating_sub(OPEN_SWEPT.load(Ordering::Relaxed)) < 500 {
+        return;
+    }
+    OPEN_SWEPT.store(now, Ordering::Relaxed);
+    let late = open_waits().expired(now);
+    for w in late {
+        hand_late(eng, w);
+    }
+}
+
+/// A file open that matched a pattern, waiting for Windows to say whether it worked.
+#[derive(Debug)]
+struct OpenWait {
+    t: u64,
+    pid: u32,
+    path: String,
+    secret: Option<detect::Secret>,
+    doc: bool,
+}
+
+/// How long an open waits for its result before the disk is asked instead.
+const OPEN_WAIT_MS: u64 = 3000;
+const OPEN_WAIT_MAX: usize = 4096;
+const STATUS_REPARSE: u32 = 0x104;
+
+/// Number of opens waiting (read without the lock on every OperationEnd).
+static OPEN_WAITING: AtomicUsize = AtomicUsize::new(0);
+static OPEN_SWEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Waiting opens by IRP address, the id a Create and its OperationEnd share.
+#[derive(Default)]
+struct OpenWaits {
+    m: HashMap<u64, OpenWait>,
+}
+
+impl OpenWaits {
+    /// Starts waiting; gives the open back when too many already wait.
+    fn start(&mut self, irp: u64, w: OpenWait) -> Option<OpenWait> {
+        if self.m.len() >= OPEN_WAIT_MAX && !self.m.contains_key(&irp) {
+            return Some(w);
+        }
+        self.m.insert(irp, w);
+        OPEN_WAITING.store(self.m.len(), Ordering::Relaxed);
+        None
+    }
+
+    fn end(&mut self, irp: u64) -> Option<OpenWait> {
+        let w = self.m.remove(&irp);
+        OPEN_WAITING.store(self.m.len(), Ordering::Relaxed);
+        w
+    }
+
+    fn expired(&mut self, now: u64) -> Vec<OpenWait> {
+        let old: Vec<u64> = self.m.iter().filter(|(_, w)| now.saturating_sub(w.t) >= OPEN_WAIT_MS).map(|(k, _)| *k).collect();
+        let v = old.iter().filter_map(|k| self.m.remove(k)).collect();
+        OPEN_WAITING.store(self.m.len(), Ordering::Relaxed);
+        v
+    }
+}
+
+fn open_waits() -> std::sync::MutexGuard<'static, OpenWaits> {
+    static W: OnceLock<std::sync::Mutex<OpenWaits>> = OnceLock::new();
+    W.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// NTSTATUS of a create -> was the file opened? Success codes count, except STATUS_REPARSE:
+/// Windows then opens the link's target, which comes as a Create of its own.
+fn open_worked(status: u32) -> bool {
+    (status as i32) >= 0 && status != STATUS_REPARSE
 }
 
 /// "\Device\HarddiskVolume3" -> "C:" for every drive letter.
@@ -453,7 +598,8 @@ pub fn proc_loop(eng: Shared, sig_tx: Sender<String>) {
             let mut e = lock(&eng);
             for mut i in infos {
                 if i.exited && i.exe.is_empty() {
-                    if let Some(s) = e.info_from_start(i.pid) {
+                    // Only a start whose program had not long exited: the id may be reused.
+                    if let Some(s) = e.info_from_start_at(i.pid, now.saturating_sub(10_000)) {
                         i = ProcInfo { exited: true, ..s }; // gone already, but its start was seen
                     }
                 }
@@ -551,14 +697,50 @@ ConvertTo-Json -InputObject @($o) -Compress"#
     }
 }
 
+/// The demo's Data use page: a year of made-up monthly totals for a few common programs, and
+/// a limit that is nearly reached.
+fn simulate_usage(eng: &Shared) {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+    let (today, _) = local_day_hour();
+    let (Ok(y), Ok(m)) = (today[..4].parse::<i64>(), today[5..7].parse::<i64>()) else { return };
+    let apps: [(String, &str, u64, u64); 6] = [
+        (r"c:\program files\google\chrome\application\chrome.exe".into(), "chrome.exe", 900 * MB, 14_000 * MB),
+        (r"c:\program files (x86)\steam\steam.exe".into(), "steam.exe", 60 * MB, 9_000 * MB),
+        (format!(r"c:\users\{user}\appdata\local\discord\app-1.0.9\discord.exe").to_lowercase(), "Discord.exe", 300 * MB, 1_800 * MB),
+        (r"c:\program files\microsoft onedrive\onedrive.exe".into(), "OneDrive.exe", 2_400 * MB, 700 * MB),
+        (r"c:\windows\system32\svchost.exe".into(), "svchost.exe", 150 * MB, 3_200 * MB),
+        (format!(r"c:\users\{user}\appdata\roaming\spotify\spotify.exe").to_lowercase(), "Spotify.exe", 40 * MB, 1_100 * MB),
+    ];
+    let mut e = lock(eng);
+    e.simulate_adblock(now_ms());
+    for k in (0..=11i64).rev() {
+        // The 15th of each of the last 11 months, and today; this month only so far.
+        let mm = y * 12 + (m - 1) - k;
+        let day = if k == 0 { today.clone() } else { format!("{:04}-{:02}-15", mm / 12, mm % 12 + 1) };
+        let f = if k == 0 { 6 } else { 8 + ((k * 7) % 5) as u64 };
+        for (key, name, o, i) in &apps {
+            e.usage.add(&day, 1, key, name, o * f / 10, i * f / 10);
+        }
+    }
+    let chrome = apps[0].0.clone();
+    e.cfg.limits.push(crate::usage::Limit { key: chrome, name: "chrome.exe".into(), bytes: 10 * 1024 * MB, block: false });
+    e.cfg.limits.push(crate::usage::Limit { key: String::new(), name: String::new(), bytes: 50 * 1024 * MB, block: false });
+}
+
 /// `--simulate`: fake programs doing bad things, to see alerts and pop-ups without real malware.
 pub fn simulate(eng: Shared) {
     std::thread::sleep(Duration::from_secs(2));
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let home = format!(r"C:\Users\{user}");
+    // The hidden, encoded PowerShell line comes from rules.json: as plain text in the exe it
+    // is what antivirus matches as a Meterpreter stager.
+    let ps_cmd = match crate::detect::rules().demo_ps_cmd.as_str() {
+        "" => "powershell.exe",
+        c => c,
+    };
     let procs: [(u32, &str, String, &str, &str, &str); 8] = [
         (90001, "invoice_viewer.exe", format!(r"{home}\Downloads\invoice_viewer.exe"), "unsigned", "", "invoice_viewer.exe --silent"),
-        (90002, "powershell.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(), "signed", "Microsoft Windows", "powershell.exe -nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIA..."),
+        (90002, "powershell.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(), "signed", "Microsoft Windows", ps_cmd),
         (90003, "updater.exe", format!(r"{home}\AppData\Roaming\updater.exe"), "unsigned", "", "updater.exe"),
         (90004, "svc_helper.exe", format!(r"{home}\AppData\Local\Temp\svc_helper.exe"), "unsigned", "", "svc_helper.exe -q"),
         (90005, "chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(), "signed", "Google LLC", "chrome.exe"),
@@ -698,7 +880,7 @@ pub fn simulate(eng: Shared) {
         // A clipper swapping a copied Bitcoin address.
         let user_copy = crate::clip::Seen {
             t: now,
-            kind: "Bitcoin address",
+            kind: "btc",
             hash: 1,
             masked: "bc1qxy…0wlh".into(),
             owner: 90005,
@@ -708,7 +890,7 @@ pub fn simulate(eng: Shared) {
         e.on_clipboard(user_copy);
         e.on_clipboard(crate::clip::Seen {
             t: now + 420,
-            kind: "Bitcoin address",
+            kind: "btc",
             hash: 2,
             masked: "bc1qxy…9wlh".into(),
             owner: 90006,
@@ -716,6 +898,8 @@ pub fn simulate(eng: Shared) {
             fg: 90005,
         });
     }
+    simulate_usage(&eng);
+    crate::devices::simulate(now_ms());
     let mut i = 0u64;
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -749,6 +933,51 @@ pub fn simulate(eng: Shared) {
 
 #[cfg(test)]
 mod tests {
+    use super::{open_worked, OpenWait, OpenWaits, OPEN_WAIT_MAX, OPEN_WAIT_MS};
+
+    fn wait(t: u64, path: &str) -> OpenWait {
+        OpenWait { t, pid: 42, path: path.into(), secret: None, doc: true }
+    }
+
+    #[test]
+    fn open_status() {
+        assert!(open_worked(0)); // STATUS_SUCCESS
+        assert!(open_worked(0x108)); // STATUS_OPLOCK_BREAK_IN_PROGRESS: opened
+        assert!(!open_worked(0x104)); // STATUS_REPARSE: the target comes as its own Create
+        assert!(!open_worked(0xC000_0034)); // STATUS_OBJECT_NAME_NOT_FOUND
+        assert!(!open_worked(0xC000_003A)); // STATUS_OBJECT_PATH_NOT_FOUND (a user folder that isn't there)
+        assert!(!open_worked(0xC000_0022)); // STATUS_ACCESS_DENIED
+        assert!(!open_worked(0xC000_0043)); // STATUS_SHARING_VIOLATION
+    }
+
+    #[test]
+    fn open_waits_match_by_irp() {
+        let mut w = OpenWaits::default();
+        assert!(w.start(0x1000, wait(5, r"C:\Users\Rober\Pictures\a.jpg")).is_none());
+        assert!(w.start(0x2000, wait(6, r"C:\Users\me\Documents\b.pdf")).is_none());
+        assert!(w.end(0x3000).is_none(), "an IRP nobody waits on");
+        assert_eq!(w.end(0x1000).unwrap().path, r"C:\Users\Rober\Pictures\a.jpg");
+        assert!(w.end(0x1000).is_none(), "each result is used once");
+        assert_eq!(w.m.len(), 1);
+    }
+
+    #[test]
+    fn open_waits_expire_and_cap() {
+        let mut w = OpenWaits::default();
+        w.start(1, wait(1_000, "old"));
+        w.start(2, wait(1_000 + OPEN_WAIT_MS, "new"));
+        let late = w.expired(1_000 + OPEN_WAIT_MS);
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].path, "old");
+        assert!(w.end(2).is_some());
+
+        for i in 0..OPEN_WAIT_MAX as u64 {
+            assert!(w.start(i, wait(0, "x")).is_none());
+        }
+        assert!(w.start(u64::MAX, wait(0, "full")).is_some(), "full: given back to check the disk");
+        assert!(w.start(7, wait(0, "same irp")).is_none(), "a reused IRP replaces its entry");
+    }
+
     #[test]
     fn dns_results() {
         let v = super::parse_dns_results("type:  5 edge.example.net;::ffff:93.184.216.34;2606:2800:220:1::248;");

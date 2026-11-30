@@ -666,25 +666,108 @@ fn client_config(own_der: &[u8]) -> Result<Arc<rustls::ClientConfig>, String> {
 
 /// Adds the certificate to the computer's trusted roots (administrator) without a temp file
 /// (an elevated program reading a file others can write could be tricked). Returns its thumbprint.
+/// Done with Windows' certificate API, not a PowerShell script: a script that decodes a
+/// certificate and adds it to the machine's roots is what antivirus reads as a man-in-the-middle
+/// implant.
+#[cfg(windows)]
 fn install_ca(der: &[u8]) -> Result<String, String> {
-    let tp = run_ps(&format!(
-        "$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,[Convert]::FromBase64String('{}'))\n$s = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine')\n$s.Open('ReadWrite'); $s.Add($c); $s.Close(); $c.Thumbprint",
-        b64(der)
-    ))?;
-    if tp.len() != 40 {
-        return Err(format!("unexpected answer from the certificate store: {tp}"));
+    use windows::Win32::Security::Cryptography::*;
+    let store = root_store()?;
+    let mut ctx: *mut CERT_CONTEXT = std::ptr::null_mut();
+    let added = unsafe { CertAddEncodedCertificateToStore(Some(store), X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, der, CERT_STORE_ADD_REPLACE_EXISTING, Some(&mut ctx)) };
+    let tp = match added {
+        Ok(()) if !ctx.is_null() => {
+            let tp = thumbprint(ctx);
+            unsafe {
+                let _ = CertFreeCertificateContext(Some(ctx));
+            }
+            tp
+        }
+        Ok(()) => Err("the certificate store gave no certificate back".to_string()),
+        Err(e) => Err(format!("Adding the certificate to the trusted roots: {e}")),
+    };
+    unsafe {
+        let _ = CertCloseStore(Some(store), 0);
     }
-    Ok(tp)
+    tp
 }
 
 /// Removes the session certificate (by thumbprint) and any leftover Kestryl inspection certificate.
+#[cfg(windows)]
 pub fn remove_ca(tp: &str) -> Result<(), String> {
-    run_ps(&format!(
-        "$s = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','LocalMachine')\n$s.Open('ReadWrite')\n@($s.Certificates | Where-Object {{ $_.Thumbprint -eq {} -or $_.Subject -like '*CN={}*' }}) | ForEach-Object {{ $s.Remove($_) }}\n$s.Close()",
-        ps_quote(tp),
-        SUBJECT
-    ))
-    .map(|_| ())
+    use windows::Win32::Security::Cryptography::*;
+    let store = root_store()?;
+    let mut doomed: Vec<*mut CERT_CONTEXT> = Vec::new();
+    let mut prev: Option<*const CERT_CONTEXT> = None;
+    loop {
+        let c = unsafe { CertEnumCertificatesInStore(store, prev) };
+        if c.is_null() {
+            break;
+        }
+        let ours = thumbprint(c).is_ok_and(|t| t.eq_ignore_ascii_case(tp)) || subject(c).contains(SUBJECT);
+        if ours {
+            doomed.push(unsafe { CertDuplicateCertificateContext(Some(c)) });
+        }
+        prev = Some(c);
+    }
+    let mut err = None;
+    for c in doomed {
+        // CertDeleteCertificateFromStore frees the context, also when it fails.
+        if let Err(e) = unsafe { CertDeleteCertificateFromStore(c) } {
+            err = Some(format!("Removing the inspection certificate: {e}"));
+        }
+    }
+    unsafe {
+        let _ = CertCloseStore(Some(store), 0);
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// The computer's trusted root store, open for changes (administrator).
+#[cfg(windows)]
+fn root_store() -> Result<windows::Win32::Security::Cryptography::HCERTSTORE, String> {
+    use windows::Win32::Security::Cryptography::*;
+    let name: Vec<u16> = "ROOT".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            CERT_QUERY_ENCODING_TYPE(0),
+            None,
+            CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_LOCAL_MACHINE_ID << CERT_SYSTEM_STORE_LOCATION_SHIFT),
+            Some(name.as_ptr() as *const core::ffi::c_void),
+        )
+    }
+    .map_err(|e| format!("Opening the computer's trusted root certificates: {e}"))
+}
+
+/// A certificate's SHA-1 thumbprint in upper-case hex, as Windows shows it.
+#[cfg(windows)]
+fn thumbprint(c: *const windows::Win32::Security::Cryptography::CERT_CONTEXT) -> Result<String, String> {
+    use windows::Win32::Security::Cryptography::*;
+    let mut h = [0u8; 20];
+    let mut n = h.len() as u32;
+    unsafe { CertGetCertificateContextProperty(c, CERT_SHA1_HASH_PROP_ID, Some(h.as_mut_ptr() as *mut core::ffi::c_void), &mut n) }
+        .map_err(|e| format!("Reading the certificate's thumbprint: {e}"))?;
+    Ok(h[..n as usize].iter().map(|b| format!("{b:02X}")).collect())
+}
+
+/// A certificate's subject as text ("Kestryl temporary HTTPS inspection").
+#[cfg(windows)]
+fn subject(c: *const windows::Win32::Security::Cryptography::CERT_CONTEXT) -> String {
+    use windows::Win32::Security::Cryptography::*;
+    let mut buf = [0u16; 512];
+    let n = unsafe { CertGetNameStringW(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, Some(&mut buf)) } as usize;
+    String::from_utf16_lossy(&buf[..n.saturating_sub(1).min(buf.len())])
+}
+
+#[cfg(not(windows))]
+fn install_ca(_der: &[u8]) -> Result<String, String> {
+    Err("Needs Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn remove_ca(_tp: &str) -> Result<(), String> {
+    Err("Needs Windows".into())
 }
 
 /// The user's proxy settings before a session, put back afterwards exactly.
@@ -1313,6 +1396,23 @@ mod tests {
     /// a TLS client that trusts only the session certificate (as a browser would during a
     /// session), and checks the form was read and the real answer came back. The test program
     /// is a Kestryl build, so a running Kestryl monitor does not alert on it.
+    /// Run by hand as administrator: adds a session certificate to the computer's trusted roots
+    /// with Windows' certificate API, finds it there, and removes it again.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_root_store_add_and_remove() {
+        assert!(is_elevated(), "run this test as administrator");
+        let ca = Ca::new(5).unwrap();
+        let tp = install_ca(&ca.der).unwrap();
+        assert_eq!(tp.len(), 40, "{tp}");
+        let listed = run_ps(&format!("@(Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object Thumbprint -eq '{tp}').Count")).unwrap();
+        assert_eq!(listed.trim(), "1", "the certificate is in the trusted roots");
+        remove_ca(&tp).unwrap();
+        let left = run_ps(&format!("@(Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {{ $_.Thumbprint -eq '{tp}' -or $_.Subject -like '*{SUBJECT}*' }}).Count")).unwrap();
+        assert_eq!(left.trim(), "0", "removed, with any leftover inspection certificate");
+    }
+
     #[test]
     #[ignore]
     fn live_decrypts_a_program() {

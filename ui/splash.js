@@ -21,5 +21,12 @@
     if (shown) return play();
     addEventListener('focus', play, { once: true });
     win.onFocusChanged(e => { if (e.payload) play(); }).catch(() => {});
+    // Opened from the tray, Windows often shows the window without giving it focus (it keeps
+    // focus where the user was), so no focus event comes and the splash sat there until the
+    // taskbar button was clicked. Asking whether the window is on screen yet catches that.
+    const t = setInterval(() => {
+      if (el.classList.contains('go') || !el.isConnected) return clearInterval(t);
+      win.isVisible().then(v => { if (v) { clearInterval(t); play(); } }).catch(() => {});
+    }, 400);
   }).catch(play);
 })();

@@ -25,12 +25,15 @@
   <button class="ri adv" data-tab="connections" data-label="Connections"><i class="ic">&#xF003;</i><span class="lb">Connections</span></button>
   <button class="ri" data-tab="alerts" data-label="Alerts"><i class="ic">&#xEA8F;</i><span class="lb">Alerts</span><span class="b" id="alert-count"></span></button>
   <button class="ri" data-tab="history" data-label="History"><i class="ic">&#xE81C;</i><span class="lb">History</span></button>
+  <button class="ri" data-tab="data" data-label="Data use"><i class="ic">&#xE9D2;</i><span class="lb">Data use</span></button>
+  <button class="ri" data-tab="devices" data-label="Devices"><i class="ic">&#xE772;</i><span class="lb">Devices</span></button>
   <div class="grp adv">Details</div>
   <button class="ri adv" data-tab="dns" data-label="DNS"><i class="ic">&#xE774;</i><span class="lb">DNS</span></button>
   <button class="ri adv" data-tab="network" data-label="Network"><i class="ic">&#xE968;</i><span class="lb">Network</span></button>
   <button class="ri adv" data-tab="decrypt" data-label="Decrypt"><i class="ic">&#xE72E;</i><span class="lb">Decrypt</span></button>
   <div class="grp">Control</div>
   <button class="ri" data-tab="blocked" data-label="Blocking"><i class="ic">&#xE733;</i><span class="lb">Blocking</span></button>
+  <button class="ri" data-tab="adblock" data-label="Ad blocking"><i class="ic">&#xE71C;</i><span class="lb">Ad blocking</span></button>
   <div class="sp"></div>
   <button class="ri cut" id="cutoff" data-label="Cut off" title="Block every program from reaching the network until you restore it"><i class="ic">&#xE7E8;</i><span class="lb">Cut off</span></button>
   <button class="ri" data-tab="settings" data-label="Settings"><i class="ic">&#xE713;</i><span class="lb">Settings</span></button>
@@ -67,7 +70,7 @@
             </div>
             <div class="bar in">
               <label class="search"><i class="ic">&#xE721;</i><input id="proc-q" type="search" placeholder="Filter programs" spellcheck="false"></label>
-              <label class="check"><input type="checkbox" id="inet-only" checked> Internet only</label>
+              <div class="seg" id="act-scope" data-value="internet" title="Which programs to list: those that used the internet, those that talked to devices on your local network, or all"><button data-v="internet" class="on">Internet</button><button data-v="lan">Local network</button><button data-v="all">Everything</button></div>
               <div class="grow"></div>
               <span class="muted" id="proc-sum"></span>
             </div>
@@ -112,6 +115,18 @@
 
     <section id="tab-history">
       <div class="scroll pad"><div class="page wide" id="history"></div></div>
+    </section>
+
+    <section id="tab-data">
+      <div class="scroll pad"><div class="page wide" id="data"></div></div>
+    </section>
+
+    <section id="tab-devices">
+      <div class="scroll pad"><div class="page wide" id="devices"></div></div>
+    </section>
+
+    <section id="tab-adblock">
+      <div class="scroll pad"><div class="page wide" id="adblock"></div></div>
     </section>
 
     <section id="tab-places">

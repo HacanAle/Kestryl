@@ -298,6 +298,44 @@ type IntelPending = (u32, bool, IpAddr, String, u16, u64, intel::Hit);
 /// Events about a process can arrive this long (ms) after it exited; later ones with the same
 /// process id belong to a newer process.
 const REUSE_GAP: u64 = 3000;
+/// How long a file open by a program not named yet waits for its late process-start event.
+const START_WAIT: u64 = 8000;
+
+/// "Only one program online" in force (Blocking tab, Advanced view).
+#[derive(Clone, Debug, Serialize)]
+pub struct OnlyApp {
+    pub name: String,
+    pub apps: Vec<String>,
+    /// Folders whose programs may connect too (a game and its launcher).
+    pub dirs: Vec<String>,
+    pub start: u64,
+    /// 0 = until you stop it.
+    pub until: u64,
+}
+
+/// A program "Ask before connecting" held back, waiting for your answer.
+#[derive(Clone, Debug, Serialize)]
+pub struct AskReq {
+    pub exe: String,
+    pub name: String,
+    pub first: u64,
+    pub last: u64,
+    pub dest: String,
+    pub port: u16,
+    pub n: u32,
+    /// When it last popped up.
+    #[serde(skip)]
+    pub popped: u64,
+}
+
+/// Firewall work the main loop does outside the engine lock.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FwTask {
+    /// Remove a Kestryl rule (a block whose time is up).
+    Remove(String),
+    /// Block a program until `until` (0 = until removed); `why` goes to the log.
+    Block { exe: String, until: u64, why: String },
+}
 
 /// A file open from the kernel file trace that matched a pattern; judged once the
 /// process is known.
@@ -402,6 +440,10 @@ pub struct Engine {
     /// Process starts from the kernel trace: pid -> (time, parent pid, exe path). Names
     /// programs that exit before they could be looked up (Docker's helpers, one-shot tools).
     pub proc_starts: HashMap<u32, (u64, u32, String)>,
+    /// Process exits from the kernel trace: pid -> time. A start record only names the program
+    /// behind an event until shortly after its exit; later, Windows may have given the id to
+    /// a new program (a closed Kestryl PowerShell check got the blame for a Docker helper).
+    pub proc_ends: HashMap<u32, u64>,
     /// Exe paths that still need a signature check (picked up by the process loop).
     pub sig_queue: Vec<String>,
     /// The folder every Kestryl build of this copy lives in (dev builds: ...\target\).
@@ -448,6 +490,31 @@ pub struct Engine {
     clip_last: Option<clip::Seen>,
     /// Where program files came from (Mark of the Web), per exe key.
     origins: HashMap<String, Value>,
+    /// Data use per program per billing period (usage.rs), and bytes per process not yet
+    /// put on a program: pid -> (out, in, rounds waited).
+    pub usage: crate::usage::Usage,
+    pub usage_dirty: bool,
+    usage_pend: HashMap<u32, (u64, u64, u8)>,
+    /// Windows Firewall blocks new outgoing connections by default ("Cut off").
+    pub cut_off: bool,
+    /// "Only one program online" in force.
+    pub only: Option<OnlyApp>,
+    /// Programs "Ask before connecting" held back.
+    pub ask_pending: Vec<AskReq>,
+    /// The WFP filters need to be set again (only-one-program or ask mode changed).
+    pub wfp_dirty: bool,
+    /// Names in Kestryl's hosts-file section, and how often programs asked for them today.
+    pub adblock: Arc<HashSet<String>>,
+    pub adblock_names: usize,
+    pub adblock_applied: crate::adblock::Applied,
+    ab_day: String,
+    ab_hits: HashMap<String, u64>,
+    ab_apps: HashMap<String, u64>,
+    ab_total: u64,
+    /// Firewall work for the main loop.
+    pub fw_tasks: Vec<FwTask>,
+    /// Kestryl rules switched off right now (they belong to a profile that is off).
+    pub off_rules: HashSet<String>,
 }
 
 impl Engine {
@@ -514,6 +581,7 @@ impl Engine {
             health: Health::default(),
             ticks: 0,
             proc_starts: HashMap::new(),
+            proc_ends: HashMap::new(),
             sig_queue: Vec::new(),
             popped: HashMap::new(),
             pop_log: VecDeque::new(),
@@ -538,6 +606,22 @@ impl Engine {
             away_dirty: false,
             clip_last: None,
             origins: HashMap::new(),
+            usage: crate::usage::Usage::default(),
+            usage_dirty: false,
+            usage_pend: HashMap::new(),
+            cut_off: false,
+            only: None,
+            ask_pending: Vec::new(),
+            wfp_dirty: false,
+            adblock: Arc::new(HashSet::new()),
+            adblock_names: 0,
+            adblock_applied: crate::adblock::Applied::default(),
+            ab_day: String::new(),
+            ab_hits: HashMap::new(),
+            ab_apps: HashMap::new(),
+            ab_total: 0,
+            fw_tasks: Vec::new(),
+            off_rules: HashSet::new(),
         };
         e.rebuild_trust();
         // Alerts an older version raised about Kestryl itself.
@@ -576,8 +660,15 @@ impl Engine {
     pub fn set_blocks(&mut self, v: &Value) {
         self.blocked_apps.clear();
         self.blocked_nets.clear();
+        self.off_rules.clear();
+        if let Some(c) = v["cut_off"].as_bool() {
+            self.cut_off = c;
+        }
         for r in v["rules"].as_array().into_iter().flatten() {
             let (id, target) = (r["id"].as_str().unwrap_or(""), r["target"].as_str().unwrap_or(""));
+            if r["enabled"].as_bool() == Some(false) && !id.is_empty() {
+                self.off_rules.insert(id.to_string());
+            }
             if r["enabled"].as_bool() == Some(false) || id.is_empty() {
                 continue;
             }
@@ -607,8 +698,14 @@ impl Engine {
         if self.sim || (self.blocked_apps.is_empty() && self.blocked_nets.is_empty() && self.cfg.domain_blocks.is_empty()) {
             return;
         }
-        let dom: HashSet<IpAddr> =
-            self.cfg.domain_blocks.iter().flat_map(|b| b.ips.iter().filter_map(|i| i.parse::<IpAddr>().ok())).map(norm_ip).collect();
+        let dom: HashSet<IpAddr> = self
+            .cfg
+            .domain_blocks
+            .iter()
+            .filter(|b| !self.off_rules.contains(&b.id))
+            .flat_map(|b| b.ips.iter().filter_map(|i| i.parse::<IpAddr>().ok()))
+            .map(norm_ip)
+            .collect();
         for (k, f) in &self.flows {
             if k.inb || f.last + 2000 < now || k.ip.is_loopback() {
                 continue;
@@ -699,13 +796,21 @@ impl Engine {
     }
 
     pub fn is_trusted(&self, exe_key: &str) -> bool {
-        self.is_own_exe(exe_key) || (self.cfg.trusted.iter().any(|t| t == exe_key) && !self.trust_broken.contains(exe_key))
+        self.is_own_exe(exe_key) || (self.cfg.trusted.iter().any(|t| t == exe_key) && !self.trust_broken.contains(exe_key)) || self.av_of(exe_key).is_some()
     }
 
     fn trusted_set(&self) -> HashSet<String> {
         let mut s: HashSet<String> = self.cfg.trusted.iter().filter(|t| !self.trust_broken.contains(*t)).cloned().collect();
         s.extend(self.own_keys());
+        s.extend(self.sigs.keys().filter(|k| self.av_of(k).is_some()).cloned());
         s
+    }
+
+    /// The antivirus product this program is (signed by its maker, in its own folder).
+    pub fn av_of(&self, exe_key: &str) -> Option<&'static str> {
+        let sig = self.sigs.get(exe_key)?;
+        let name = exe_key.rsplit('\\').next().unwrap_or(exe_key);
+        detect::av_engine(name, exe_key, &sig.status, &sig.signer)
     }
 
     pub fn view(&self, pid: u32) -> Option<ProcView> {
@@ -725,7 +830,7 @@ impl Engine {
         };
         Some(ProcView {
             script: detect::script_kind(&name),
-            browser: detect::is_browser(&name),
+            browser: detect::is_browser_at(&name, &exe_key),
             name,
             exe_key,
             sig,
@@ -853,7 +958,11 @@ impl Engine {
         }
         let mut flag = String::new();
         let name_trusted = self.name_trust(&name).0;
-        let local = self.hosts_names.contains(&name);
+        let blocked = self.adblock.contains(&name);
+        if blocked {
+            self.count_blocked(&name, pid);
+        }
+        let local = self.hosts_names.contains(&name) || blocked;
         if let Some(h) = self.intel.domain(&name).filter(|_| !name_trusted && status == 0 && !self.is_own_pid(pid)) {
             self.dns_pending.push(DnsPending { t: now, pid, q: name.clone(), burst: false, n: 0, intel: Some(h) });
             flag = "known malware server".into();
@@ -951,11 +1060,38 @@ impl Engine {
             self.procs.remove(&pid);
         }
         crate::util::own_child_reused(pid, now);
+        self.proc_ends.remove(&pid);
         self.proc_starts.insert(pid, (now, ppid, exe));
+    }
+
+    /// A process exited (kernel process trace).
+    pub fn on_proc_stop(&mut self, now: u64, pid: u32) {
+        if pid <= 4 {
+            return;
+        }
+        if self.proc_ends.len() > 20_000 {
+            self.proc_ends.retain(|_, t| *t + 10 * MIN > now);
+        }
+        self.proc_ends.insert(pid, now);
+        if let Some(p) = self.procs.get_mut(&pid).filter(|p| !p.sim) {
+            p.exited = true;
+            if p.gone == 0 {
+                p.gone = now;
+            }
+        }
     }
 
     /// Process details from its start event (for programs that are already gone).
     pub fn info_from_start(&self, pid: u32) -> Option<ProcInfo> {
+        self.info_from_start_at(pid, 0)
+    }
+
+    /// The start record of the program that had process id `pid` at time `at` (0 = any time):
+    /// none when that program had already exited well before `at`.
+    pub fn info_from_start_at(&self, pid: u32, at: u64) -> Option<ProcInfo> {
+        if at != 0 && self.proc_ends.get(&pid).is_some_and(|end| end + REUSE_GAP < at) {
+            return None;
+        }
         let (_, ppid, exe) = self.proc_starts.get(&pid)?;
         let base = |p: &str| p.rsplit('\\').next().unwrap_or(p).to_string();
         let parent_name = self
@@ -968,8 +1104,8 @@ impl Engine {
     }
 
     /// Adds process details learnt from a start event, and queues its signature check.
-    fn adopt_start(&mut self, pid: u32) -> bool {
-        let Some(info) = self.info_from_start(pid) else { return false };
+    fn adopt_start(&mut self, pid: u32, at: u64) -> bool {
+        let Some(info) = self.info_from_start_at(pid, at) else { return false };
         let key = info.exe_key();
         if !self.sigs.contains_key(&key) {
             self.sigs.insert(key, SigInfo { status: "pending".into(), signer: String::new() });
@@ -1040,9 +1176,26 @@ impl Engine {
             if p.win.len() > 60 {
                 p.win.pop_front();
             }
+            if d != (0, 0) && !self.sim {
+                let u = self.usage_pend.entry(*pid).or_default();
+                u.0 += d.0;
+                u.1 += d.1;
+            }
         }
         if self.ticks % 5 == 0 {
             self.fold_away(false);
+        }
+        if self.ticks % 10 == 0 {
+            self.fold_usage();
+        }
+        if self.ticks % 30 == 0 {
+            self.check_limits(now);
+            self.check_expiry(now);
+        }
+        if self.only.as_ref().is_some_and(|o| o.until != 0 && now >= o.until) {
+            let o = self.only.take().expect("checked");
+            self.wfp_dirty = true;
+            self.raise_sys(now, Finding { rule: "only_app", sev: 1, title: format!("Time is up: every program can go online again ({} only)", o.name), why: "\"Only one program online\" ended by itself, as set. Windows Firewall rules and your blocks apply as before.".into(), group: "only".into() }, "Kestryl");
         }
 
         self.enforce_blocks(now);
@@ -1264,11 +1417,19 @@ impl Engine {
                 continue;
             }
             let stale = self.procs.get(&ev.pid).is_none_or(|p| p.exited && p.exe.is_empty());
-            if stale && !self.adopt_start(ev.pid) && !self.procs.contains_key(&ev.pid) {
-                if ev.t + 5000 > now {
-                    self.file_pending.push(ev); // process details not resolved yet
+            if stale && !self.adopt_start(ev.pid, ev.t) {
+                // Not named yet. File opens and process starts come from two ETW sessions, each
+                // flushed about once a second, so a helper's start often arrives after its file
+                // open, and after the process lookup already left a nameless "gone" entry. Judging
+                // then blamed "a program that closed too fast" for Docker's own helpers reading
+                // .docker\config.json. Wait for the start event first.
+                if ev.t + START_WAIT > now {
+                    self.file_pending.push(ev);
+                    continue;
                 }
-                continue;
+                if !self.procs.contains_key(&ev.pid) {
+                    continue; // never seen at all
+                }
             }
             // Windows reuses process ids. A file open that arrives seconds after the program with
             // this id was seen gone came from a newer program whose start event is late: forget
@@ -1298,8 +1459,10 @@ impl Engine {
             if detect::file_silent(&v.name, &exe) || (v.class == Class::System && v.script == Script::None) || self.is_trusted(&v.exe_key) {
                 continue;
             }
+            // A real browser: signed or installed in Program Files, not in Temp or Downloads.
+            let genuine = v.class != Class::Risky && v.sig != "invalid" && (v.sig == "signed" || v.class == Class::Installed);
             match ev.secret {
-                Some(s) if !detect::secret_owner(s.kind, &v.name, &exe) => self.on_secret(now, ev.pid, &v, s, ev.path, unknown),
+                Some(s) if !detect::secret_owner(s.kind, &v.name, &exe, genuine) => self.on_secret(now, ev.pid, &v, s, ev.path, unknown),
                 Some(_) => {}
                 None if ev.doc && !detect::is_sync_client(&v.name) => self.on_doc(now, ev.pid, ev.path),
                 None => {}
@@ -1426,6 +1589,33 @@ impl Engine {
         }
     }
 
+    /// Why Kestryl should not ask Microsoft Defender to scan: another antivirus is the active one
+    /// and Defender's real-time protection is off. Returns that antivirus' name.
+    pub fn defender_skip(&self) -> Option<String> {
+        if self.audit["defender"]["rtp"].as_bool() != Some(false) {
+            return None;
+        }
+        self.audit["av"]
+            .as_array()?
+            .iter()
+            .filter(|a| a["on"].as_bool() == Some(true))
+            .filter_map(|a| a["name"].as_str())
+            .find(|n| !n.to_lowercase().contains("defender"))
+            .map(String::from)
+    }
+
+    /// What a reviewed program's file was when you marked it as seen: its signature, or for
+    /// an unsigned file its size and date. A changed file shows up for review again.
+    pub fn review_fp(&self, key: &str) -> String {
+        self.fingerprint(key).unwrap_or_else(|| {
+            let (len, mt) = match std::fs::metadata(key) {
+                Ok(m) => (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())),
+                Err(_) => (0, 0),
+            };
+            format!("file:{len}:{mt}")
+        })
+    }
+
     /// Trust follows the file: a trusted program that was replaced or lost its signature
     /// is watched again (and reported once).
     fn check_trust(&mut self, now: u64) {
@@ -1509,12 +1699,14 @@ impl Engine {
         self.burst.retain(|_, q| q.back().is_some_and(|(t, _)| *t + MIN > now));
         if self.ticks % 60 == 0 {
             self.proc_starts.retain(|_, s| s.0 + 30 * MIN > now);
+            self.proc_ends.retain(|_, t| *t + 30 * MIN > now);
             self.popped.retain(|_, t| *t + 10 * MIN > now);
         }
         let listen: HashSet<u32> = self.listeners.iter().map(|l| l.pid).collect();
         let recent_dns: HashSet<u32> = self.dns_log.iter().take(500).map(|d| d.pid).collect();
         self.dns_pids.retain(|p| recent_dns.contains(p));
-        let files: HashSet<u32> = self.secrets.keys().chain(self.docs.keys()).copied().collect();
+        // ...and programs with a file open still waiting to be judged (see START_WAIT).
+        let files: HashSet<u32> = self.secrets.keys().chain(self.docs.keys()).copied().chain(self.file_pending.iter().map(|f| f.pid)).collect();
         self.procs.retain(|pid, p| {
             p.sim
                 || !p.exited
@@ -2068,7 +2260,7 @@ impl Engine {
             let fd = Finding {
                 rule: "clipboard_swap",
                 sev: 3,
-                title: format!("A copied {} was swapped on the clipboard", s.kind),
+                title: format!("A copied {} was swapped on the clipboard", clip::label(s.kind)),
                 why: format!(
                     "You copied {} (in {before}), and {} ms later {owner} replaced it with a different one: {}. This is how \"clipper\" malware steals payments: you paste the attacker's address without noticing. Do not send anything to what you just pasted. Copy the address again and compare every character; end and block {owner}, then run a full virus scan.",
                     p.masked,
@@ -2092,7 +2284,7 @@ impl Engine {
                 let fd = Finding {
                     rule: "clipboard_swap",
                     sev: 3,
-                    title: format!("{owner} put a {} on your clipboard from the background", s.kind),
+                    title: format!("{owner} put a {} on your clipboard from the background", clip::label(s.kind)),
                     why: format!(
                         "{owner} is not the window you were using, yet it placed {} on the clipboard. {} Clipper malware does this to make you paste the attacker's address. Compare what you paste with the original before sending anything, and end and block {owner} if you don't know it.",
                         s.masked,
@@ -2236,6 +2428,320 @@ impl Engine {
         }
     }
 
+    // ---------------------------------------------------------------- data use, limits, expiry
+
+    /// Puts the last seconds' internet bytes of each process on its program.
+    fn fold_usage(&mut self) {
+        if self.usage_pend.is_empty() {
+            return;
+        }
+        let (today, _) = local_day_hour();
+        let day = self.cfg.usage_day;
+        let pend = std::mem::take(&mut self.usage_pend);
+        for (pid, (o, i, waited)) in pend {
+            let info = self.procs.get(&pid).cloned().or_else(|| self.info_from_start(pid));
+            match info {
+                Some(info) => {
+                    let key = info.exe_key();
+                    self.usage.add(&today, day, &key, &info.name, o, i);
+                    self.usage_dirty = true;
+                }
+                // A process not named yet gets a minute; then its bytes count as unidentified.
+                None if waited < 6 => {
+                    self.usage_pend.insert(pid, (o, i, waited + 1));
+                }
+                None => {
+                    self.usage.add(&today, day, "(unidentified)", "Programs that closed too fast to identify", o, i);
+                    self.usage_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Data limits: a note at 80 %, an alert at 100 % (and a block until the period ends when
+    /// that was chosen).
+    fn check_limits(&mut self, now: u64) {
+        if self.cfg.limits.is_empty() || self.sim {
+            return;
+        }
+        let (today, _) = local_day_hour();
+        let hits = self.usage.check(&today, self.cfg.usage_day, &self.cfg.limits);
+        if hits.is_empty() {
+            return;
+        }
+        self.usage_dirty = true;
+        let end = self.usage.periods.last().map(|p| p.end.clone()).unwrap_or_default();
+        for (l, used, step) in hits {
+            let who = if l.key.is_empty() { "All programs together".to_string() } else { l.name.clone() };
+            let blocking = step == 100 && l.block && !l.key.is_empty() && l.key.contains('\\');
+            let title = if step == 100 { format!("{who} reached the data limit ({} of {})", fmt_bytes(used), fmt_bytes(l.bytes)) } else { format!("{who} used 80 % of the data limit ({} of {})", fmt_bytes(used), fmt_bytes(l.bytes)) };
+            let why = if blocking {
+                format!("You set this limit for {who} and chose to block it when it is reached. It is blocked until {end}, when the next period starts; remove the block on the Blocking tab to let it online sooner, or raise the limit on the Data use page.")
+            } else if step == 100 {
+                format!("You set a monthly limit of {} for {who}. Nothing was blocked; raise the limit or turn on blocking on the Data use page.", fmt_bytes(l.bytes))
+            } else {
+                format!("{who} has used {} of its {} limit this period (until {end}).", fmt_bytes(used), fmt_bytes(l.bytes))
+            };
+            let fd = Finding { rule: "data_limit", sev: if step == 100 { 2 } else { 1 }, title, why, group: format!("{}|{step}", l.key) };
+            match self.procs.values().find(|p| !p.exited && p.exe_key() == l.key).map(|p| p.pid) {
+                Some(pid) => self.raise(now, pid, fd, Dest::default()),
+                None => self.raise_sys(now, fd, &who),
+            }
+            if blocking {
+                let until = local_midnight_ms(&end).unwrap_or(now + 30 * 24 * HOUR);
+                self.fw_tasks.push(FwTask::Block { exe: l.key.clone(), until, why: "data limit".into() });
+            }
+        }
+    }
+
+    /// Blocks whose time is up go to the main loop for removal.
+    fn check_expiry(&mut self, now: u64) {
+        let due: Vec<String> = self.cfg.expiry.iter().filter(|(_, t)| **t <= now).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            self.cfg.expiry.remove(&id);
+            self.dirty_cfg = true;
+            if !self.fw_tasks.contains(&FwTask::Remove(id.clone())) {
+                self.fw_tasks.push(FwTask::Remove(id));
+            }
+        }
+    }
+
+    /// A rule is gone (removed by Kestryl or by its time running out): forget its expiry,
+    /// profile membership and, for a website, its address list.
+    pub fn rule_removed(&mut self, id: &str) {
+        self.cfg.expiry.remove(id);
+        for p in self.cfg.profiles.iter_mut() {
+            p.rules.retain(|r| r != id);
+        }
+        self.cfg.domain_blocks.retain(|b| b.id != id);
+        self.fw_forget(id);
+        self.dirty_cfg = true;
+    }
+
+    /// Rules that must be on and off for the profile in force: (on, off).
+    pub fn profile_rules(&self) -> (Vec<String>, Vec<String>) {
+        let mut on = Vec::new();
+        let mut off = Vec::new();
+        for p in &self.cfg.profiles {
+            for r in &p.rules {
+                if p.name == self.cfg.profile { on.push(r.clone()) } else { off.push(r.clone()) }
+            }
+        }
+        off.retain(|r| !on.contains(r));
+        (on, off)
+    }
+
+    // ---------------------------------------------------------------- only one program / ask
+
+    /// What the WFP filters should do now.
+    pub fn wfp_plan(&self) -> crate::wfp::Plan {
+        use crate::wfp::Plan;
+        if let Some(o) = &self.only {
+            return Plan::Only { apps: o.apps.clone(), dirs: o.dirs.clone() };
+        }
+        if self.cfg.ask.on {
+            let mut apps: Vec<String> = self.cfg.ask.allowed.clone();
+            apps.retain(|a| !self.blocked_apps.contains_key(a));
+            apps.sort();
+            apps.dedup();
+            return Plan::Allow { apps };
+        }
+        Plan::Off
+    }
+
+    /// A connection one of Kestryl's WFP filters held back (`app` is WFP's device path).
+    pub fn on_held(&mut self, now: u64, app: &str, remote: &str, port: u16) {
+        let exe = crate::collect::display_path(app);
+        let key = exe.to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        // Only one program "and its folder": the filters list the folder's programs one by one;
+        // one they miss (started later, or deeper down) gets through from its next try.
+        if let Some(o) = &mut self.only {
+            let inside = o.dirs.iter().any(|d| key.starts_with(&format!("{}\\", d.trim_end_matches('\\').to_lowercase())));
+            if inside && !o.apps.iter().any(|a| a.eq_ignore_ascii_case(&exe)) && std::path::Path::new(&exe).is_file() {
+                o.apps.push(exe);
+                self.wfp_dirty = true;
+            }
+            return;
+        }
+        if !self.cfg.ask.on || self.cfg.ask.allowed.contains(&key) || self.blocked_apps.contains_key(&key) || self.is_own_exe(&key) {
+            return;
+        }
+        // Windows' own programs are never asked about. The filters list the common ones; any
+        // other one is allowed from its next try (not one in a folder anyone can write to).
+        if windows_owned(&key) && std::path::Path::new(&exe).is_file() {
+            self.cfg.ask.allowed.push(key);
+            self.dirty_cfg = true;
+            self.wfp_dirty = true;
+            return;
+        }
+        let name = exe.rsplit('\\').next().unwrap_or(&exe).to_string();
+        let dest = remote.parse::<IpAddr>().ok().and_then(|ip| self.dns.get(&norm_ip(ip)).cloned()).unwrap_or_else(|| remote.to_string());
+        let pop = match self.ask_pending.iter_mut().find(|r| r.exe.eq_ignore_ascii_case(&exe)) {
+            Some(r) => {
+                r.last = now;
+                r.n += 1;
+                r.dest = dest.clone();
+                r.port = port;
+                r.popped + 10 * MIN <= now
+            }
+            None => {
+                self.ask_pending.push(AskReq { exe: exe.clone(), name: name.clone(), first: now, last: now, dest: dest.clone(), port, n: 1, popped: 0 });
+                true
+            }
+        };
+        if pop {
+            if let Some(r) = self.ask_pending.iter_mut().find(|r| r.exe.eq_ignore_ascii_case(&exe)) {
+                r.popped = now;
+            }
+            self.raise_ask(now, &exe, &name, &dest, port);
+        }
+    }
+
+    /// The "allow or block?" pop-up for a program held back.
+    fn raise_ask(&mut self, now: u64, exe: &str, name: &str, dest: &str, port: u16) {
+        let key = format!("ask_connect|{}", exe.to_lowercase());
+        // One alert per program: an older one comes back to the top as unread.
+        if let Some(i) = self.alerts.iter().position(|a| a.key == key) {
+            let mut a = self.alerts.remove(i).expect("found");
+            a.last = now;
+            a.count += 1;
+            a.read = false;
+            a.domain = dest.to_string();
+            a.port = port;
+            self.notify.push(a.clone());
+            self.alerts.push_front(a);
+            self.dirty_alerts = true;
+            return;
+        }
+        let sig = self.sigs.get(&exe.to_lowercase()).cloned().unwrap_or_default();
+        self.seq += 1;
+        let a = Alert {
+            id: self.seq,
+            t: now,
+            last: now,
+            count: 1,
+            sev: 2,
+            rule: "ask_connect".into(),
+            title: format!("{name} wants to go online"),
+            why: format!("Ask before connecting is on, and {name} has not been allowed yet, so Kestryl is holding it back. Allow it if you know it; Block keeps it offline with a Windows Firewall rule (also when Kestryl is closed)."),
+            pid: 0,
+            name: name.to_string(),
+            exe: exe.to_string(),
+            signer: if sig.status == "signed" { sig.signer } else { sig.status },
+            parent: String::new(),
+            cmd: String::new(),
+            ip: String::new(),
+            domain: dest.to_string(),
+            port,
+            bytes_out: 0,
+            read: false,
+            key,
+            sim: false,
+            files: vec![],
+            service: String::new(),
+            system: false,
+            origin: crate::origin::summary(&self.origin_of(exe)),
+        };
+        // Always shown, whatever the pop-up level: the program waits for this answer.
+        self.notify.push(a.clone());
+        self.alerts.push_front(a);
+        self.dirty_alerts = true;
+    }
+
+    /// Your answer for a held-back program. Returns the message for the UI.
+    pub fn ask_answer(&mut self, exe: &str, allow: bool) -> String {
+        let key = exe.to_lowercase();
+        let name = exe.rsplit('\\').next().unwrap_or(exe).to_string();
+        self.ask_pending.retain(|r| !r.exe.eq_ignore_ascii_case(exe));
+        for a in self.alerts.iter_mut().filter(|a| a.rule == "ask_connect" && a.exe.eq_ignore_ascii_case(exe)) {
+            a.read = true;
+        }
+        self.dirty_alerts = true;
+        if allow {
+            if !self.cfg.ask.allowed.contains(&key) {
+                self.cfg.ask.allowed.push(key.clone());
+            }
+            self.known.insert(key);
+            self.dirty_cfg = true;
+            self.wfp_dirty = true;
+            format!("{name} may go online now.")
+        } else {
+            self.cfg.ask.allowed.retain(|a| a != &key);
+            self.dirty_cfg = true;
+            self.wfp_dirty = true;
+            self.fw_tasks.push(FwTask::Block { exe: exe.to_string(), until: 0, why: "ask before connecting".into() });
+            format!("{name} stays offline (blocked in Windows Firewall).")
+        }
+    }
+
+    /// Turning ask mode on: every program already seen online, and every program running now,
+    /// is allowed; only programs new after this are asked about.
+    pub fn ask_start(&mut self) -> usize {
+        let mut keys: HashSet<String> = self.known.iter().filter(|k| k.contains('\\')).cloned().collect();
+        keys.extend(self.procs.values().filter(|p| !p.exe.is_empty() && !p.sim).map(|p| p.exe_key()));
+        keys.retain(|k| !self.blocked_apps.contains_key(k));
+        for k in &self.cfg.ask.allowed {
+            keys.insert(k.clone());
+        }
+        let mut v: Vec<String> = keys.into_iter().collect();
+        v.sort();
+        let n = v.len();
+        self.cfg.ask.allowed = v;
+        self.cfg.ask.on = true;
+        self.dirty_cfg = true;
+        self.wfp_dirty = true;
+        n
+    }
+
+    // ---------------------------------------------------------------- ad blocking
+
+    fn count_blocked(&mut self, name: &str, pid: u32) {
+        let (today, _) = local_day_hour();
+        if self.ab_day != today {
+            self.ab_day = today;
+            self.ab_hits.clear();
+            self.ab_apps.clear();
+            self.ab_total = 0;
+        }
+        self.ab_total += 1;
+        if self.ab_hits.len() < 20_000 || self.ab_hits.contains_key(name) {
+            *self.ab_hits.entry(name.to_string()).or_default() += 1;
+        }
+        let who = self.procs.get(&pid).map(|p| p.name.clone()).unwrap_or_else(|| format!("pid {pid}"));
+        *self.ab_apps.entry(who).or_default() += 1;
+    }
+
+    /// Today's blocked look-ups: total, top names, top programs.
+    /// The --simulate demo's Ad blocking page: on, with the recommended lists and a day of
+    /// made-up blocked lookups. Only the numbers: the demo never writes the hosts file.
+    pub fn simulate_adblock(&mut self, now: u64) {
+        self.cfg.adblock.on = true;
+        let per = vec![("oisd_small".to_string(), 62_874, now - 3_600_000, String::new()), ("pgl".to_string(), 3_512, now - 3_600_000, String::new())];
+        self.adblock_applied = crate::adblock::Applied { t: now - 3_600_000, names: 64_906, capped: false, err: String::new(), per };
+        self.adblock_names = 64_906;
+        self.ab_day = local_day_hour().0;
+        let names = [
+            ("doubleclick.net", 412), ("googlesyndication.com", 288), ("google-analytics.com", 251), ("app-measurement.com", 164), ("scorecardresearch.com", 97),
+            ("ads.linkedin.com", 61), ("adnxs.com", 58), ("taboola.com", 44), ("criteo.com", 39), ("hotjar.com", 27),
+        ];
+        let apps = [("chrome.exe", 1_012), ("msedge.exe", 344), ("Spotify.exe", 121), ("Discord.exe", 64)];
+        self.ab_hits = names.iter().map(|(n, c)| (n.to_string(), *c)).collect();
+        self.ab_apps = apps.iter().map(|(n, c)| (n.to_string(), *c)).collect();
+        self.ab_total = apps.iter().map(|(_, c)| *c).sum();
+    }
+
+    pub fn adblock_stats(&self) -> Value {
+        let top = |m: &HashMap<String, u64>| {
+            let mut v: Vec<(&String, &u64)> = m.iter().collect();
+            v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            v.into_iter().take(12).map(|(k, n)| json!({ "name": k, "n": n })).collect::<Vec<_>>()
+        };
+        json!({ "day": self.ab_day, "total": self.ab_total, "names": top(&self.ab_hits), "apps": top(&self.ab_apps), "in_file": self.adblock_names })
+    }
+
     // ---------------------------------------------------------------- views for the UI
 
     fn proc_name(&self, pid: u32) -> String {
@@ -2243,7 +2749,8 @@ impl Engine {
     }
 
     pub fn snapshot(&self, now: u64) -> Value {
-        let mut per: HashMap<u32, (usize, usize, bool, usize)> = HashMap::new();
+        // Per process: connections, open ones, any to the internet, open incoming, any on the local network.
+        let mut per: HashMap<u32, (usize, usize, bool, usize, bool)> = HashMap::new();
         let mut hidden_flows = 0usize;
         for (k, f) in &self.flows {
             if f.hidden {
@@ -2255,8 +2762,10 @@ impl Engine {
             if f.open {
                 e.1 += 1;
             }
-            if scope(&k.ip) == Scope::Internet {
-                e.2 = true;
+            match scope(&k.ip) {
+                Scope::Internet => e.2 = true,
+                Scope::Lan | Scope::Multicast => e.4 = true,
+                Scope::Loopback => {}
             }
             if k.inb && f.open {
                 e.3 += 1;
@@ -2273,7 +2782,7 @@ impl Engine {
             .map(|(pid, p)| {
                 let info = self.procs.get(pid);
                 let v = self.view(*pid);
-                let (n, open, inet, inb) = per.get(pid).copied().unwrap_or_default();
+                let (n, open, inet, inb, lan) = per.get(pid).copied().unwrap_or_default();
                 let key = v.as_ref().map(|v| v.exe_key.clone()).unwrap_or_default();
                 let sig = self.sigs.get(&key);
                 let name_l = info.map(|i| i.name.to_lowercase()).unwrap_or_default();
@@ -2291,11 +2800,12 @@ impl Engine {
                     "class": v.as_ref().map(|v| v.class).unwrap_or(Class::Unknown),
                     "script": v.as_ref().map(|v| v.script).unwrap_or(Script::None),
                     "browser": v.as_ref().map(|v| v.browser).unwrap_or(false),
-                    "trusted": self.is_trusted(&key),
+                    "trusted": self.is_trusted(&key) && self.av_of(&key).is_none(),
+                    "av": self.av_of(&key),
                     "own": self.is_own_pid(*pid),
                     "trust_broken": self.trust_broken.contains(&key),
                     "out": p.out, "in": p.inb, "rate_out": p.rate_out, "rate_in": p.rate_in,
-                    "flows": n, "open": open, "internet": inet, "incoming": inb, "last": p.last,
+                    "flows": n, "open": open, "internet": inet, "lan": lan, "incoming": inb, "last": p.last,
                     "alerts": alert_by.get(&key).copied().unwrap_or(0),
                     "services": self.services.get(pid).cloned().unwrap_or_default(),
                     "remote": detect::remote_tool(&name_l),
@@ -2323,6 +2833,11 @@ impl Engine {
             "popups": self.cfg.popups,
             "hidden_flows": hidden_flows,
             "decrypt": crate::decrypt::current(),
+            "only": self.only,
+            "ask": self.cfg.ask.on,
+            "ask_pending": self.ask_pending.len(),
+            "adblock": { "on": self.cfg.adblock.on, "paused_until": self.cfg.adblock.paused_until, "names": self.adblock_names, "blocked_today": self.ab_total },
+            "profile": self.cfg.profile,
         })
     }
 
@@ -2526,9 +3041,11 @@ impl Engine {
                 } else {
                     "ok"
                 };
+                let seen = self.cfg.reviewed.get(k).is_some_and(|fp| *fp == self.review_fp(k));
                 Some(json!({ "exe": k, "class": class, "sig": st, "signer": sig.map(|s| s.signer.clone()).unwrap_or_default(),
                              "risk": risk, "trusted": self.is_trusted(k), "exists": std::path::Path::new(k).exists(),
-                             "blocked": self.blocked_apps.get(&k.to_lowercase()), "from": from.get(k) }))
+                             "blocked": self.blocked_apps.get(&k.to_lowercase()), "from": from.get(k), "seen": seen,
+                             "seen_changed": !seen && self.cfg.reviewed.contains_key(k) }))
             })
             .collect();
         let rank = |v: &Value| match v["risk"].as_str() {
@@ -2927,6 +3444,185 @@ mod tests {
     }
 
     #[test]
+    fn ask_before_connecting_holds_asks_once_and_remembers_the_answer() {
+        let mut e = eng();
+        e.known.insert(r"c:\program files\old\old.exe".into());
+        let n = e.ask_start();
+        assert!(e.cfg.ask.on && n >= 1 && e.cfg.ask.allowed.contains(&r"c:\program files\old\old.exe".to_string()));
+        assert!(e.wfp_dirty);
+        assert!(matches!(e.wfp_plan(), crate::wfp::Plan::Allow { .. }));
+        // A new program tries twice: one pop-up, always shown whatever the pop-up level.
+        e.cfg.popup_min = 3;
+        e.on_held(1000, r"C:\Users\a\Downloads\new.exe", "203.0.113.5", 443);
+        e.on_held(2000, r"C:\Users\a\Downloads\new.exe", "203.0.113.5", 443);
+        assert_eq!(e.ask_pending.len(), 1);
+        assert_eq!(e.ask_pending[0].n, 2);
+        assert_eq!(e.notify.iter().filter(|a| a.rule == "ask_connect").count(), 1);
+        // Already allowed or Kestryl itself: never asked.
+        e.on_held(3000, r"C:\Program Files\Old\old.exe", "203.0.113.5", 443);
+        assert_eq!(e.ask_pending.len(), 1);
+        // Allow: on the list, filters to be set again, the alert read.
+        let msg = e.ask_answer(r"C:\Users\a\Downloads\new.exe", true);
+        assert!(msg.contains("may go online"));
+        assert!(e.cfg.ask.allowed.contains(&r"c:\users\a\downloads\new.exe".to_string()) && e.ask_pending.is_empty());
+        assert!(e.alerts.iter().filter(|a| a.rule == "ask_connect").all(|a| a.read));
+        // Block: a firewall task, not on the list.
+        e.on_held(4000, r"C:\Tools\other.exe", "198.51.100.1", 80);
+        e.ask_answer(r"C:\Tools\other.exe", false);
+        assert!(e.fw_tasks.iter().any(|t| matches!(t, FwTask::Block { exe, until: 0, .. } if exe == r"C:\Tools\other.exe")));
+        assert!(!e.cfg.ask.allowed.contains(&r"c:\tools\other.exe".to_string()));
+        // A Windows program the filters did not list: allowed from its next try, no question.
+        let wv = crate::util::system_exe("curl.exe").display().to_string();
+        e.wfp_dirty = false;
+        e.on_held(4500, &wv, "198.51.100.1", 443);
+        assert!(e.cfg.ask.allowed.contains(&wv.to_lowercase()) && e.wfp_dirty && e.ask_pending.is_empty());
+        // ...but not from a Windows folder anyone can write to.
+        assert!(!crate::util::windows_owned(&crate::util::windows_dir().join("Temp").join("x.exe").display().to_string()));
+        assert!(!crate::util::windows_owned(&crate::util::windows_dir().join("System32").join("Tasks").join("x.exe").display().to_string()));
+        assert!(crate::util::windows_owned(&wv));
+        // While only one program may be online, held attempts are expected: no questions.
+        e.only = Some(OnlyApp { name: "x.exe".into(), apps: vec![r"C:\x.exe".into()], dirs: vec![], start: 0, until: 0 });
+        e.on_held(5000, r"C:\Tools\third.exe", "198.51.100.1", 80);
+        assert!(e.ask_pending.is_empty());
+        assert!(matches!(e.wfp_plan(), crate::wfp::Plan::Only { .. }));
+        // "and its folder": a program there that the filters missed gets through from its next try.
+        let dir = crate::util::windows_dir().join("System32").display().to_string();
+        e.only = Some(OnlyApp { name: "x.exe".into(), apps: vec![r"C:\x.exe".into()], dirs: vec![dir], start: 0, until: 0 });
+        e.wfp_dirty = false;
+        e.on_held(5500, &wv, "198.51.100.1", 443);
+        assert!(e.wfp_dirty && e.only.as_ref().unwrap().apps.len() == 2);
+        e.on_held(5600, r"C:\Tools\third.exe", "198.51.100.1", 80);
+        assert_eq!(e.only.as_ref().unwrap().apps.len(), 2, "outside the folder: still cut off");
+    }
+
+    #[test]
+    fn data_limit_warns_then_blocks_until_the_period_ends() {
+        let mut e = eng();
+        let (today, _) = local_day_hour();
+        let key = r"c:\games\steam.exe".to_string();
+        e.cfg.limits = vec![crate::usage::Limit { key: key.clone(), name: "steam.exe".into(), bytes: 1000 * MB, block: true }];
+        e.usage.add(&today, 1, &key, "steam.exe", 850 * MB, 0);
+        e.check_limits(10_000);
+        assert!(e.alerts.iter().any(|a| a.rule == "data_limit" && a.sev == 1));
+        assert!(e.fw_tasks.is_empty(), "80 %: a note only");
+        e.usage.add(&today, 1, &key, "steam.exe", 200 * MB, 0);
+        e.check_limits(20_000);
+        assert!(e.alerts.iter().any(|a| a.rule == "data_limit" && a.sev == 2));
+        let until = e.fw_tasks.iter().find_map(|t| match t { FwTask::Block { exe, until, .. } if *exe == key => Some(*until), _ => None }).expect("blocked");
+        assert!(until > now_ms(), "until the next period");
+        e.check_limits(30_000);
+        assert_eq!(e.fw_tasks.len(), 1, "once");
+    }
+
+    #[test]
+    fn timed_blocks_end_and_profiles_switch_rules() {
+        let mut e = eng();
+        e.cfg.expiry.insert("Kestryl-domain-1".into(), 5_000);
+        e.cfg.expiry.insert("Kestryl-ip-2".into(), u64::MAX);
+        e.cfg.domain_blocks.push(crate::config::DomainBlock { domain: "example.com".into(), id: "Kestryl-domain-1".into(), ips: vec!["203.0.113.1".into()], tracker: false });
+        e.cfg.profiles = vec![
+            crate::config::Profile { name: "Gaming".into(), rules: vec!["Kestryl-domain-1".into(), "Kestryl-app-3".into()] },
+            crate::config::Profile { name: "Work".into(), rules: vec!["Kestryl-app-4".into()] },
+        ];
+        e.check_expiry(10_000);
+        assert_eq!(e.fw_tasks, vec![FwTask::Remove("Kestryl-domain-1".into())]);
+        assert!(e.cfg.expiry.contains_key("Kestryl-ip-2"));
+        e.rule_removed("Kestryl-domain-1");
+        assert!(e.cfg.domain_blocks.is_empty() && !e.cfg.profiles[0].rules.contains(&"Kestryl-domain-1".to_string()));
+        e.cfg.profile = "Gaming".into();
+        assert_eq!(e.profile_rules(), (vec!["Kestryl-app-3".to_string()], vec!["Kestryl-app-4".to_string()]));
+        e.cfg.profile = String::new();
+        assert_eq!(e.profile_rules().0.len(), 0);
+        assert_eq!(e.profile_rules().1.len(), 2);
+        // A rule paused by its profile does not count as a block (no connection closing).
+        e.set_blocks(&json!({ "rules": [{ "id": "Kestryl-app-3", "kind": "app", "target": r"C:\g\game.exe", "enabled": false }], "cut_off": false }));
+        assert!(e.off_rules.contains("Kestryl-app-3") && e.blocked_apps.is_empty());
+    }
+
+    #[test]
+    fn antivirus_engines_and_fake_browsers() {
+        let mut e = eng();
+        let path = detect::rules().samples.iter().find(|(k, _)| k == "passwords").map(|(_, p)| p.clone()).unwrap();
+        let s = detect::secret_file(&path.to_lowercase());
+        // Kaspersky's engine, signed, in its folder: quiet, and shown as the antivirus.
+        let avp = r"C:\Program Files (x86)\Kaspersky Lab\Kaspersky 21.20\avp.exe";
+        e.procs.insert(50, ProcInfo { pid: 50, name: "avp.exe".into(), exe: avp.into(), ..Default::default() });
+        e.sigs.insert(avp.to_lowercase(), SigInfo { status: "signed".into(), signer: "AO Kaspersky Lab".into() });
+        assert_eq!(e.av_of(&avp.to_lowercase()), Some("Kaspersky"));
+        assert!(e.is_trusted(&avp.to_lowercase()));
+        // A "chrome.exe" in Temp, unsigned, reading Chrome's passwords: a stealer, high.
+        let fake = r"C:\Users\a\AppData\Local\Temp\chrome.exe";
+        e.procs.insert(51, ProcInfo { pid: 51, name: "chrome.exe".into(), exe: fake.into(), ..Default::default() });
+        e.sigs.insert(fake.to_lowercase(), SigInfo { status: "unsigned".into(), signer: String::new() });
+        // The real Chrome reading them: its own file.
+        let real = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        e.procs.insert(52, ProcInfo { pid: 52, name: "chrome.exe".into(), exe: real.into(), ..Default::default() });
+        e.sigs.insert(real.to_lowercase(), SigInfo { status: "signed".into(), signer: "Google LLC".into() });
+        for pid in [50, 51, 52] {
+            e.on_file(1000, pid, path.clone(), s, false);
+        }
+        e.tick(1500);
+        let reads: Vec<(&str, u8)> = e.alerts.iter().filter(|a| a.rule == "secret_read").map(|a| (a.exe.as_str(), a.sev)).collect();
+        assert_eq!(reads, vec![(fake, 3)], "only the fake browser");
+    }
+
+    #[test]
+    fn only_one_program_ends_by_itself() {
+        let mut e = eng();
+        e.only = Some(OnlyApp { name: "game.exe".into(), apps: vec![r"C:\g\game.exe".into()], dirs: vec![], start: 0, until: 5_000 });
+        e.tick(4_000);
+        assert!(e.only.is_some());
+        e.tick(6_000);
+        assert!(e.only.is_none() && e.wfp_dirty);
+        assert!(e.alerts.iter().any(|a| a.rule == "only_app"));
+        assert_eq!(e.wfp_plan(), crate::wfp::Plan::Off);
+    }
+
+    #[test]
+    fn blocked_ad_names_are_counted_and_never_look_like_tunnelling() {
+        let mut e = eng();
+        e.adblock = Arc::new(["x1q7zr9k2m4v8b3n6c5.tracker.example".to_string()].into_iter().collect());
+        e.on_dns(1000, 7, "x1q7zr9k2m4v8b3n6c5.tracker.example", vec!["0.0.0.0".parse().unwrap()], 0);
+        let st = e.adblock_stats();
+        assert_eq!(st["total"], 1);
+        assert_eq!(st["apps"][0]["name"], "invoice.exe");
+        assert!(e.dns_log.iter().all(|d| d.flag.is_empty()), "a random-looking blocked name is not flagged");
+    }
+
+    #[test]
+    fn a_start_record_of_an_exited_program_never_names_a_reused_id() {
+        let mut e = eng();
+        let path = detect::rules().samples.iter().find(|(k, _)| k == "keys").map(|(_, p)| p.clone()).unwrap();
+        let s = detect::secret_file(&path.to_lowercase());
+        let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        // A Kestryl PowerShell check ran as pid 13108 and exited minutes ago; its records stay.
+        e.on_proc_start(1000, 13108, 27332, ps.into());
+        e.on_proc_stop(10_000, 13108);
+        // A Docker helper got the same id, opened a key file and exited before its start
+        // event or the process poll could name it (2026-11-26 08:58, Kestryl 1.8.6).
+        e.on_file(200_000, 13108, path.clone(), s, false);
+        e.tick(200_500);
+        assert!(!e.procs.get(&13108).is_some_and(|p| p.name == "powershell.exe"), "the old start record is not used");
+        assert!(e.info_from_start_at(13108, 190_000).is_none());
+        // The poll finds nothing running: one quiet unidentified note.
+        e.procs.insert(13108, ProcInfo { pid: 13108, name: "pid 13108".into(), exited: true, gone: 201_000, ..Default::default() });
+        e.tick(206_000);
+        assert!(!e.alerts.iter().any(|a| a.rule == "secret_read"), "still waiting for a late start event");
+        e.tick(200_000 + START_WAIT + 1);
+        let reads: Vec<&Alert> = e.alerts.iter().filter(|a| a.rule == "secret_read").collect();
+        assert_eq!(reads.len(), 1);
+        assert_ne!(reads[0].name, "powershell.exe");
+        assert_eq!(reads[0].sev, 1);
+        // A program that opens the file and exits at once is still named from its start.
+        e.on_proc_start(300_000, 600, 1, r"C:\Users\a\AppData\Local\Temp\steal.exe".into());
+        e.on_file(300_100, 600, path.clone(), s, false);
+        e.on_proc_stop(300_200, 600);
+        e.sigs.insert(r"c:\users\a\appdata\local\temp\steal.exe".into(), SigInfo { status: "unsigned".into(), signer: String::new() });
+        e.tick(300_500);
+        assert!(e.alerts.iter().any(|a| a.rule == "secret_read" && a.name == "steal.exe" && a.sev == 3));
+    }
+
+    #[test]
     fn short_lived_programs_are_named_and_grouped() {
         let mut e = eng();
         let path = detect::rules().samples.iter().find(|(k, _)| k == "keys").map(|(_, p)| p.clone()).unwrap();
@@ -3140,6 +3836,38 @@ mod tests {
         assert!(e.alerts.iter().any(|a| a.rule == "secret_read" && a.name == "grabber.exe"));
     }
 
+    /// Docker's credential helper reads .docker\config.json and exits; its file open arrives
+    /// first, the process lookup finds it gone (a nameless entry), and its start event comes
+    /// a second later from the other ETW session. It must be named, not "closed too fast".
+    #[test]
+    fn late_start_event_names_the_helper() {
+        let mut e = eng();
+        let cfg = r"C:\Users\a\.docker\config.json".to_string();
+        let s = detect::secret_file(&cfg.to_lowercase());
+        e.on_file(1000, 47652, cfg.clone(), s, false);
+        // What the process lookup leaves for a process that is already gone, start not seen yet.
+        e.procs.insert(47652, ProcInfo { pid: 47652, name: "pid 47652".into(), exited: true, gone: 1200, ..Default::default() });
+        e.tick(1500);
+        e.tick(2000);
+        assert!(!e.alerts.iter().any(|a| a.rule == "secret_read"), "judged before its start event: {:?}", e.alerts.iter().map(|a| &a.title).collect::<Vec<_>>());
+        let helper = r"C:\Program Files\Docker\Docker\resources\bin\docker-credential-desktop.exe";
+        e.on_proc_start(2200, 47652, 4, helper.into());
+        e.tick(2500);
+        e.sigs.insert(helper.to_lowercase(), SigInfo { status: "signed".into(), signer: "Docker Inc".into() });
+        e.tick(3000);
+        e.tick(20_000);
+        assert!(!e.alerts.iter().any(|a| a.rule == "secret_read"), "{:?}", e.alerts.iter().map(|a| &a.title).collect::<Vec<_>>());
+        assert!(e.procs.get(&47652).is_some_and(|p| p.name == "docker-credential-desktop.exe"));
+        assert!(e.file_pending.is_empty());
+        // A program whose start never comes is still reported, once the wait is over.
+        e.on_file(30_000, 48000, cfg.clone(), s, false);
+        e.procs.insert(48000, ProcInfo { pid: 48000, name: "pid 48000".into(), exited: true, gone: 30_200, ..Default::default() });
+        e.tick(30_500);
+        assert!(!e.alerts.iter().any(|a| a.rule == "secret_read"));
+        e.tick(40_000);
+        assert!(e.alerts.iter().any(|a| a.rule == "secret_read" && a.sev == 1));
+    }
+
     #[test]
     fn reused_id_of_a_kestryl_check_is_not_trusted() {
         crate::util::own_child_started(4848);
@@ -3187,7 +3915,7 @@ mod tests {
     #[test]
     fn clipboard_swap_is_caught() {
         let mut e = eng();
-        let seen = |t, hash, owner: u32, exe: &str, fg| crate::clip::Seen { t, kind: "Bitcoin address", hash, masked: format!("bc1q…{hash}"), owner, owner_exe: exe.into(), fg };
+        let seen = |t, hash, owner: u32, exe: &str, fg| crate::clip::Seen { t, kind: "btc", hash, masked: format!("bc1q…{hash}"), owner, owner_exe: exe.into(), fg };
         // You copy an address in the browser, then copy another one there: fine.
         e.on_clipboard(seen(1000, 1, 50, r"C:\Program Files\Google\Chrome\Application\chrome.exe", 50));
         e.on_clipboard(seen(2000, 2, 50, r"C:\Program Files\Google\Chrome\Application\chrome.exe", 50));
