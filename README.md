@@ -51,7 +51,7 @@ It is free and open source, and runs entirely on your PC. You don't need an acco
 
 ## What's new in 1.9.1
 
-<p align="center"><img src="docs/assets/whats-new-1.9.1.png" alt="Kestryl 1.9.1: ad and tracker blocking, data use and limits, devices on your network, ask before connecting, only one program online, block profiles, dashboard in your browser, Frost themes" width="100%"></p>
+<p align="center"><img src="docs/assets/whats-new-1.9.1.png" alt="Kestryl 1.9.1: malware phones home, Kestryl hangs up. Alerts for password stealers, malware servers and remote control with one-click Block internet, plus ad and tracker blocking, data use and limits, devices on your network, ask before connecting, only one program online and a phone dashboard" width="100%"></p>
 
 - **Ad and tracker blocking** for every program, from well-known lists (OISD, Peter Lowe, EasyPrivacy, StevenBlack, HaGeZi, AdGuard) or your own.
 - **Data use and limits**: data per program per month or billing period, a note at 80 %, an alert at 100 % and an optional block until the period renews.
