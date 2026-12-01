@@ -806,6 +806,25 @@ impl Engine {
         s
     }
 
+    /// What was done about an alert since it was raised, as things are now: its program blocked
+    /// (or allowed or trusted), or its site blocked. "" when nothing yet.
+    pub fn alert_done(&self, a: &Alert) -> &'static str {
+        let k = a.exe.to_lowercase();
+        if !k.is_empty() && self.blocked_apps.contains_key(&k) {
+            return "blocked";
+        }
+        if !a.domain.is_empty() && self.cfg.domain_blocks.iter().any(|b| !b.tracker && b.domain.eq_ignore_ascii_case(&a.domain)) {
+            return "site_blocked";
+        }
+        if a.rule == "ask_connect" && !k.is_empty() && self.cfg.ask.allowed.contains(&k) && !self.ask_pending.iter().any(|r| r.exe.eq_ignore_ascii_case(&a.exe)) {
+            return "allowed";
+        }
+        if !k.is_empty() && !a.system && self.cfg.trusted.contains(&k) {
+            return "trusted";
+        }
+        ""
+    }
+
     pub fn is_trusted(&self, exe_key: &str) -> bool {
         self.is_own_exe(exe_key) || (self.cfg.trusted.iter().any(|t| t == exe_key) && !self.trust_broken.contains(exe_key)) || self.av_of(exe_key).is_some()
     }
@@ -2801,9 +2820,12 @@ impl Engine {
     /// made-up blocked lookups. Only the numbers: the demo never writes the hosts file.
     pub fn simulate_adblock(&mut self, now: u64) {
         self.cfg.adblock.on = true;
-        let per = vec![("oisd_small".to_string(), 62_874, now - 3_600_000, String::new()), ("pgl".to_string(), 3_512, now - 3_600_000, String::new())];
-        self.adblock_applied = crate::adblock::Applied { t: now - 3_600_000, names: 64_906, capped: false, err: String::new(), per };
-        self.adblock_names = 64_906;
+        // Peter Lowe's list plus OISD Small: above the warning level, so the demo shows it.
+        self.cfg.adblock.lists = vec!["pgl".into(), "oisd_small".into()];
+        let per = vec![("pgl".to_string(), 3_512, now - 3_600_000, String::new()), ("oisd_small".to_string(), 62_874, now - 3_600_000, String::new())];
+        let n = 65_911;
+        self.adblock_applied = crate::adblock::Applied { t: now - 3_600_000, names: n, err: String::new(), per };
+        self.adblock_names = n;
         self.ab_day = local_day_hour().0;
         let names = [
             ("doubleclick.net", 412), ("googlesyndication.com", 288), ("google-analytics.com", 251), ("app-measurement.com", 164), ("scorecardresearch.com", 97),
@@ -3147,7 +3169,7 @@ impl Engine {
             "file_alerts": file_alerts,
             "remote": remote, "sessions": sessions, "incoming": incoming,
             "risky": risky,
-            "known_total": self.known.len(), "review": review,
+            "known_total": self.known.len(), "review": review, "status_seen": self.cfg.status_seen,
             "trust_broken": self.trust_broken.iter().collect::<Vec<_>>(),
             "audit": self.audit, "audit_t": self.audit_t, "audit_error": self.audit_error,
             "intel": { "lists": self.intel.lists, "size": self.intel.size(), "demo": self.intel.demo },

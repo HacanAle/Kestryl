@@ -20,10 +20,13 @@ use std::sync::atomic::AtomicBool;
 
 pub const BEGIN: &str = "# >>> Kestryl ad and tracker blocking (managed by Kestryl, do not edit) >>>";
 pub const END: &str = "# <<< Kestryl ad and tracker blocking <<<";
-/// Most names Kestryl writes. A Windows hosts file with many more slows name lookups down.
-pub const MAX_NAMES: usize = 250_000;
-/// Above this the Blocking page warns that lookups may get slower.
-pub const BIG: usize = 120_000;
+/// There is no limit on the names Kestryl writes (the user's decision, 1 Dec 2026), but Windows'
+/// DNS Client re-reads the whole hosts file at every start, every change and every flush, and
+/// answers no name lookup meanwhile: 20,000 names took about 40 s, 65,000 about 3 minutes, and
+/// 142,000 hung it for good (every program but browsers with their own resolver offline;
+/// incident of 30 Nov 2026). Above this the Ad blocking page warns, and turning on another list
+/// asks first.
+pub const BIG: usize = 15_000;
 
 /// Set by the UI: rebuild and rewrite the section now.
 pub static APPLY_NOW: AtomicBool = AtomicBool::new(false);
@@ -49,13 +52,13 @@ pub struct List {
 }
 
 pub const LISTS: &[List] = &[
-    List { id: "oisd_small", name: "OISD Small", desc: "Ads, trackers and malware, picked so that nothing normal breaks. The best first choice.", url: "https://small.oisd.nl/domainswild2", kind: Kind::Ads, default_on: true, approx: 63_000 },
+    List { id: "oisd_small", name: "OISD Small", desc: "Ads, trackers and malware, picked so that nothing normal breaks.", url: "https://small.oisd.nl/domainswild2", kind: Kind::Ads, default_on: false, approx: 63_000 },
     List { id: "pgl", name: "Peter Lowe's list", desc: "A small, long-running list of ad and tracking servers.", url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext", kind: Kind::Ads, default_on: true, approx: 3_500 },
     List { id: "easyprivacy", name: "EasyPrivacy", desc: "Tracking and analytics servers, from the list ad blockers in browsers use.", url: "https://easylist.to/easylist/easyprivacy.txt", kind: Kind::Trackers, default_on: false, approx: 43_000 },
     List { id: "onehosts_lite", name: "1Hosts Lite", desc: "Ads and trackers, kept small to avoid breaking sites.", url: "https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/hosts.win", kind: Kind::Trackers, default_on: false, approx: 22_000 },
     List { id: "stevenblack", name: "StevenBlack Unified", desc: "Ads and malware sites, merged from several well-known lists.", url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", kind: Kind::Ads, default_on: false, approx: 81_000 },
     List { id: "hagezi_light", name: "HaGeZi Light", desc: "Ads, trackers, metrics and malware; the light edition.", url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt", kind: Kind::Trackers, default_on: false, approx: 85_000 },
-    List { id: "adguard", name: "AdGuard DNS filter", desc: "AdGuard's own DNS list of ads and trackers. Very large: lookups may get slower.", url: "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt", kind: Kind::Ads, default_on: false, approx: 195_000 },
+    List { id: "adguard", name: "AdGuard DNS filter", desc: "AdGuard's own DNS list of ads and trackers.", url: "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt", kind: Kind::Ads, default_on: false, approx: 195_000 },
 ];
 
 /// Never written: Windows, Defender, Microsoft sign-in and updates, and what Kestryl needs.
@@ -88,6 +91,9 @@ pub struct Cfg {
     pub allow: Vec<String>,
     /// Blocking paused until this time (ms); 0 = not paused.
     pub paused_until: u64,
+    /// When Kestryl last wrote its section (ms; 0 = never). Automatic updates write at most
+    /// once a day (`due`).
+    pub written: u64,
 }
 
 impl Default for Cfg {
@@ -99,6 +105,7 @@ impl Default for Cfg {
             block: Vec::new(),
             allow: Vec::new(),
             paused_until: 0,
+            written: 0,
         }
     }
 }
@@ -108,7 +115,6 @@ impl Default for Cfg {
 pub struct Applied {
     pub t: u64,
     pub names: usize,
-    pub capped: bool,
     pub err: String,
     /// Per list id (or custom URL): names read, download time, last download error.
     pub per: Vec<(String, usize, u64, String)>,
@@ -197,18 +203,15 @@ fn adblock_name(rest: &str) -> Option<&str> {
 }
 
 /// Every name to write, from the cached lists plus your own names, minus allowed and
-/// protected ones; sorted, at most MAX_NAMES. Returns (names, capped, per-list counts).
-pub fn build(cfg: &Cfg) -> (Vec<String>, bool, Vec<(String, usize, u64, String)>) {
-    let mut set: HashSet<String> = HashSet::new();
+/// protected ones; sorted, no limit. Returns (names, per-list counts).
+pub fn build(cfg: &Cfg) -> (Vec<String>, Vec<(String, usize, u64, String)>) {
+    // Your own names, then the lists from the smallest up, then your own list addresses.
+    let mut order: Vec<String> = cfg.block.iter().filter_map(|b| clean(b)).collect();
     let mut allow: HashSet<String> = cfg.allow.iter().filter_map(|a| clean(a)).collect();
     let mut per = Vec::new();
-    let keys: Vec<String> = cfg
-        .lists
-        .iter()
-        .filter(|id| LISTS.iter().any(|l| l.id == id.as_str()))
-        .cloned()
-        .chain(cfg.custom.iter().filter(|c| c.on).map(|c| c.url.clone()))
-        .collect();
+    let mut lists: Vec<&List> = LISTS.iter().filter(|l| cfg.lists.iter().any(|id| id == l.id)).collect();
+    lists.sort_by_key(|l| l.approx);
+    let keys: Vec<String> = lists.iter().map(|l| l.id.to_string()).chain(cfg.custom.iter().filter(|c| c.on).map(|c| c.url.clone())).collect();
     for key in keys {
         let f = cache_file(&key);
         let t = mtime(&f);
@@ -216,18 +219,16 @@ pub fn build(cfg: &Cfg) -> (Vec<String>, bool, Vec<(String, usize, u64, String)>
             Ok(b) => {
                 let (blk, alw) = parse(&String::from_utf8_lossy(&b));
                 per.push((key, blk.len(), t, String::new()));
-                set.extend(blk);
+                order.extend(blk);
                 allow.extend(alw);
             }
             Err(_) => per.push((key, 0, 0, "not downloaded yet".into())),
         }
     }
-    set.extend(cfg.block.iter().filter_map(|b| clean(b)));
-    let mut names: Vec<String> = set.into_iter().filter(|n| !allow.contains(n) && !protected(n)).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut names: Vec<String> = order.into_iter().filter(|n| !allow.contains(n) && !protected(n) && seen.insert(n.clone())).collect();
     names.sort();
-    let capped = names.len() > MAX_NAMES;
-    names.truncate(MAX_NAMES);
-    (names, capped, per)
+    (names, per)
 }
 
 fn mtime(p: &std::path::Path) -> u64 {
@@ -239,8 +240,10 @@ fn mtime(p: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Downloads the lists in use that are missing or older than a day (all of them with
-/// `force`). Returns the errors per key; true in the second value when anything changed.
+/// Downloads the lists in use that were never downloaded (all of them with `force`). Lists are
+/// updated only when you ask (on, a list ticked, Update lists now): every new hosts file makes
+/// Windows read it again in full, with no name lookups meanwhile. Returns the errors per key;
+/// true in the second value when anything changed.
 pub fn refresh(cfg: &Cfg, force: bool) -> (Vec<(String, String)>, bool) {
     let mut errs = Vec::new();
     let mut changed = false;
@@ -254,7 +257,7 @@ pub fn refresh(cfg: &Cfg, force: bool) -> (Vec<(String, String)>, bool) {
         .collect();
     for (key, url) in urls {
         let f = cache_file(&key);
-        if !force && mtime(&f) + 24 * 3600 * 1000 > now_ms() {
+        if !force && f.exists() {
             continue;
         }
         match download(&agent, &url) {
@@ -296,6 +299,63 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// The names in Kestryl's section of a hosts file (None when it has no section).
+pub fn section_names(file: &[u8]) -> Option<HashSet<String>> {
+    let mut inside = false;
+    let mut found = false;
+    let mut out = HashSet::new();
+    for line in file.split(|b| *b == b'\n') {
+        let t = line.trim_ascii();
+        if t.starts_with(b"# >>> Kestryl") {
+            inside = true;
+            found = true;
+            continue;
+        }
+        if t.starts_with(b"# <<< Kestryl") {
+            inside = false;
+            continue;
+        }
+        if inside {
+            if let Some(n) = t.strip_prefix(b"0.0.0.0 ") {
+                out.insert(String::from_utf8_lossy(n).trim().to_string());
+            }
+        }
+    }
+    found.then_some(out)
+}
+
+/// Least share of names that must differ before an automatic update rewrites the file.
+pub const MIN_CHANGE: f64 = 0.01;
+/// Least time between two automatic rewrites.
+pub const MIN_GAP_MS: u64 = 24 * 3600 * 1000;
+
+/// Whether an automatic apply (Kestryl starting, a list download, a retry) writes `names` into
+/// the hosts file that holds `current`. Windows' DNS Client reads the whole file again after
+/// every write, and answers no lookup meanwhile, so small list changes wait: a write happens
+/// when the section must go (blocking off), is new, or when at least 1 % of the names changed
+/// and the last write is a day old. Changes you make
+/// (a list, a name, on/off, Update lists now) are written at once and never come through here.
+pub fn due(current: &[u8], names: &[String], last_write: u64, now: u64) -> Result<(), &'static str> {
+    let Some(old) = section_names(current) else {
+        return if names.is_empty() { Err("nothing to write") } else { Ok(()) };
+    };
+    if names.is_empty() {
+        return Ok(());
+    }
+    let same = names.iter().filter(|n| old.contains(n.as_str())).count();
+    let differ = (old.len() - same) + (names.len() - same);
+    if differ == 0 {
+        return Err("no change");
+    }
+    if (differ as f64) < MIN_CHANGE * old.len().max(names.len()) as f64 {
+        return Err("less than 1 % of the names changed");
+    }
+    if last_write != 0 && now < last_write + MIN_GAP_MS {
+        return Err("written less than a day ago");
+    }
+    Ok(())
+}
+
 /// The file with Kestryl's section replaced by `names` (removed when empty). Every byte
 /// outside the section stays as it was: line ends, text in other encodings, blank lines. A
 /// file that never had the section and gets none comes back byte for byte, so the hosts file
@@ -335,9 +395,10 @@ pub fn with_section(current: &[u8], names: &[String]) -> Vec<u8> {
     out
 }
 
-/// Writes Kestryl's section (or removes it when `names` is empty), then empties Windows'
-/// name cache so the change applies at once. Administrator only.
-pub fn write(names: &[String]) -> Result<(), String> {
+/// Writes Kestryl's section (or removes it when `names` is empty). `flush` then empties Windows'
+/// name cache so the change applies at once (for changes you make; the DNS Client re-reads the
+/// file by itself anyway). True when the file was changed. Administrator only.
+pub fn write(names: &[String], flush: bool) -> Result<bool, String> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let path = hosts_path();
     // Read, changed and written through one handle no other program may open meanwhile, so
@@ -350,14 +411,14 @@ pub fn write(names: &[String]) -> Result<(), String> {
     // program, and never lock it, so Windows can always read it.
     let peek = std::fs::read(&path).map_err(|e| format!("could not read the hosts file ({e})"))?;
     if with_section(&peek, names) == peek {
-        return Ok(());
+        return Ok(false);
     }
     let mut f = open_locked(&path).map_err(|e| hosts_error(&e))?;
     let mut cur = Vec::new();
     f.read_to_end(&mut cur).map_err(|e| format!("could not read the hosts file ({e})"))?;
     let next = with_section(&cur, names);
     if next == cur {
-        return Ok(());
+        return Ok(false);
     }
     // The file as it was before Kestryl first changed it, once.
     let backup = crate::config::dir().join("hosts.before-kestryl");
@@ -373,8 +434,10 @@ pub fn write(names: &[String]) -> Result<(), String> {
     })()
     .map_err(|e| hosts_error(&e))?;
     drop(f);
-    flush_dns();
-    Ok(())
+    if flush {
+        flush_dns();
+    }
+    Ok(true)
 }
 
 /// Opens the hosts file for reading and writing with no sharing (no other program can open it
@@ -442,18 +505,72 @@ pub fn view(cfg: &Cfg, a: &Applied) -> Value {
         })
         .collect();
     json!({ "on": cfg.on, "paused_until": cfg.paused_until, "lists": lists, "custom": custom, "block": cfg.block, "allow": cfg.allow,
-            "applied": a, "max": MAX_NAMES, "big": BIG })
+            "applied": a, "big": BIG })
 }
 
 /// `kestryl.exe --cleanup` (run by the uninstaller): Kestryl's section out of the hosts file.
 pub fn cleanup() {
-    // The uninstaller waits for this: up to about 4 minutes while another program holds the
-    // file (Windows' DNS Client took up to 3 minutes to read a 65,000-name section).
-    for i in 0..80 {
-        match write(&[]) {
-            Ok(()) => return,
-            Err(e) if i == 79 => log(&format!("uninstall cleanup: {e}")),
+    // The uninstaller waits for this: up to about half a minute while another program holds the
+    // file (Windows' DNS Client can read a long section for minutes). After that Windows itself
+    // swaps in the file without the section at the next start, before its DNS Client runs: an
+    // uninstall that gave up left 142,000 names behind, and the PC offline after every restart.
+    for i in 0..15 {
+        match write(&[], true) {
+            Ok(_) => {
+                cancel_boot_cleanup();
+                return;
+            }
+            Err(e) if i == 14 => match cleanup_at_boot(&hosts_path()) {
+                Ok(()) => log(&format!("uninstall cleanup: {e}; Windows removes it at the next start")),
+                Err(e2) => log(&format!("uninstall cleanup: {e}; planning it for the next start failed too: {e2}")),
+            },
             Err(_) => std::thread::sleep(std::time::Duration::from_secs(2)),
+        }
+    }
+}
+
+/// The hosts file without Kestryl's section, waiting next to it for the next start of Windows.
+pub fn pending_path(hosts: &std::path::Path) -> PathBuf {
+    hosts.with_file_name("hosts.kestryl-pending")
+}
+
+/// Writes the hosts file as it should be (without Kestryl's section) next to it, and asks Windows
+/// to put it in place at the next start (MoveFileEx, "delay until reboot": what installers do
+/// with a file in use; no task, no script). Reading works while Windows' DNS Client holds it.
+pub fn cleanup_at_boot(hosts: &std::path::Path) -> Result<(), String> {
+    let cur = std::fs::read(hosts).map_err(|e| format!("could not read the hosts file ({e})"))?;
+    let next = with_section(&cur, &[]);
+    if next == cur {
+        return Ok(());
+    }
+    let pending = pending_path(hosts);
+    std::fs::write(&pending, &next).map_err(|e| format!("could not write {} ({e})", pending.display()))?;
+    replace_at_boot(&pending, hosts)
+}
+
+#[cfg(windows)]
+fn replace_at_boot(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING};
+    let w = |p: &std::path::Path| p.display().to_string().encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (f, t) = (w(from), w(to));
+    unsafe { MoveFileExW(PCWSTR(f.as_ptr()), PCWSTR(t.as_ptr()), MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING) }.map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn replace_at_boot(_from: &std::path::Path, _to: &std::path::Path) -> Result<(), String> {
+    Err("Needs Windows".into())
+}
+
+/// Kestryl looks after the hosts file again (installed again before the restart): the file an
+/// uninstall left for the next start goes, so Windows has nothing to swap in (a planned move of a
+/// file that is gone does nothing).
+pub fn cancel_boot_cleanup() {
+    let p = pending_path(&hosts_path());
+    if p.exists() {
+        match std::fs::remove_file(&p) {
+            Ok(()) => log("adblock: hosts cleanup planned by an uninstall is not needed any more"),
+            Err(e) => log(&format!("adblock: could not remove {} ({e})", p.display())),
         }
     }
 }
@@ -494,8 +611,8 @@ mod tests {
         let t = std::time::Instant::now();
         let (errs, _) = refresh(&cfg, true);
         println!("errors: {errs:?} ({:?})", t.elapsed());
-        let (names, capped, per) = build(&cfg);
-        println!("{} names, capped {capped}, per list {:?}", names.len(), per.iter().map(|p| (&p.0, p.1)).collect::<Vec<_>>());
+        let (names, per) = build(&cfg);
+        println!("{} names, per list {:?}", names.len(), per.iter().map(|p| (&p.0, p.1)).collect::<Vec<_>>());
         let text = with_section(b"127.0.0.1 localhost\r\n", &names);
         println!("section size {} KB; protected left out: {}", text.len() / 1024, names.iter().filter(|n| protected(n)).count());
         assert!(errs.is_empty() && names.len() > 30_000);
@@ -551,8 +668,90 @@ mod tests {
 
     #[test]
     fn build_merges_lists_minus_allowed_and_protected() {
-        let cfg = Cfg { on: true, lists: vec![], custom: vec![], block: vec!["Mine.Example.com".into(), "settings-win.data.microsoft.com".into()], allow: vec!["mine.example.com".into()], paused_until: 0 };
-        let (names, capped, _) = build(&cfg);
-        assert!(names.is_empty() && !capped, "{names:?}");
+        let cfg = Cfg { on: true, lists: vec![], custom: vec![], block: vec!["Mine.Example.com".into(), "settings-win.data.microsoft.com".into()], allow: vec!["mine.example.com".into()], paused_until: 0, written: 0 };
+        let (names, _) = build(&cfg);
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    /// No limit: every name of every picked list is written (the user's decision, 1 Dec 2026).
+    #[test]
+    fn big_lists_are_written_whole() {
+        let _ = std::fs::create_dir_all(dir());
+        let small: String = (0..100).map(|i| format!("0.0.0.0 zz-small{i}.example.com\n")).collect();
+        let big: String = (0..30_000).map(|i| format!("0.0.0.0 a-big{i:06}.example.net\n")).collect();
+        std::fs::write(cache_file("pgl"), small).unwrap();
+        std::fs::write(cache_file("stevenblack"), big).unwrap();
+        let cfg = Cfg { on: true, lists: vec!["stevenblack".into(), "pgl".into()], block: vec!["mine.example.org".into()], ..Default::default() };
+        let (names, _) = build(&cfg);
+        assert_eq!(names.len(), 30_000 + 100 + 1);
+        assert!(names.contains(&"mine.example.org".to_string()), "your own names first");
+        assert!((0..100).all(|i| names.contains(&format!("zz-small{i}.example.com"))), "the small list is complete");
+        assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted: the same lists give the same file");
+        assert_eq!(build(&cfg).0, names);
+        let _ = std::fs::remove_file(cache_file("pgl"));
+        let _ = std::fs::remove_file(cache_file("stevenblack"));
+    }
+
+    #[test]
+    fn defaults_stay_under_the_warning() {
+        let n: usize = LISTS.iter().filter(|l| l.default_on).map(|l| l.approx).sum();
+        assert!(n <= BIG, "{n}");
+    }
+
+    /// An uninstall that cannot get at the hosts file leaves it without Kestryl's section next to
+    /// it, for Windows to swap in at the next start (the swap itself needs administrator rights).
+    #[test]
+    fn boot_cleanup_file_is_the_hosts_file_without_the_section() {
+        let dir = std::env::temp_dir().join(format!("kestryl-cleanup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        let user: &[u8] = b"# \x83e\x83X\x83g\r\n127.0.0.1 my.dev.site\n\n127.0.0.1 tail.lan";
+        let on = with_section(user, &["a.example.com".into(), "b.example.com".into()]);
+        std::fs::write(&hosts, &on).unwrap();
+        let r = cleanup_at_boot(&hosts);
+        assert_eq!(std::fs::read(pending_path(&hosts)).unwrap(), with_section(&on, &[]), "the user's bytes, no section");
+        assert_eq!(pending_path(&hosts).file_name().unwrap(), "hosts.kestryl-pending");
+        if !is_elevated() {
+            assert!(r.is_err(), "planning a move at boot needs administrator rights");
+        }
+        // Nothing to remove: no file is left behind.
+        std::fs::remove_file(pending_path(&hosts)).unwrap();
+        std::fs::write(&hosts, user).unwrap();
+        assert!(cleanup_at_boot(&hosts).is_ok() && !pending_path(&hosts).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn names(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|i| format!("n{i:06}.example.com")).collect()
+    }
+
+    #[test]
+    fn section_names_reads_only_kestryls_section() {
+        let f = with_section(b"127.0.0.1 my.lan\r\n0.0.0.0 mine.example\r\n", &names(0..3));
+        let got = section_names(&f).unwrap();
+        assert_eq!(got.len(), 3);
+        assert!(got.contains("n000001.example.com") && !got.contains("mine.example"));
+        assert!(section_names(b"127.0.0.1 my.lan\r\n").is_none());
+    }
+
+    /// Automatic updates: at most one rewrite a day, and only for a real change (the restart
+    /// problem of 1.9.2 was Windows re-reading the whole file after every small list change).
+    #[test]
+    fn automatic_rewrites_wait_for_a_real_change_once_a_day() {
+        const DAY: u64 = MIN_GAP_MS;
+        let now = 10 * DAY;
+        let base = b"127.0.0.1 localhost\r\n".to_vec();
+        let cur = with_section(&base, &names(0..10_000));
+        // Nothing changed, or a few names (under 1 %): left alone, however old the last write.
+        assert_eq!(due(&cur, &names(0..10_000), 0, now), Err("no change"));
+        assert_eq!(due(&cur, &names(20..10_020), now - 5 * DAY, now), Err("less than 1 % of the names changed"));
+        // A bigger change: written once the last write is a day old.
+        assert_eq!(due(&cur, &names(200..10_200), now - DAY / 2, now), Err("written less than a day ago"));
+        assert_eq!(due(&cur, &names(200..10_200), now - DAY, now), Ok(()));
+        assert_eq!(due(&cur, &names(200..10_200), 0, now), Ok(()), "never written by this version");
+        // Always written: blocking off (remove), a new section.
+        assert_eq!(due(&cur, &[], now - 1, now), Ok(()));
+        assert_eq!(due(&base, &names(0..10), now - 1, now), Ok(()));
+        assert_eq!(due(&base, &[], now - 1, now), Err("nothing to write"));
     }
 }

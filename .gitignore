@@ -29,3 +29,6 @@ desktop.ini
 
 # Kestryl update signing key (see docs/BUILDING.md). Keep a backup elsewhere.
 .signing/
+
+# Local beta builds, test results and incident notes (not part of the source)
+Claude outputs/
