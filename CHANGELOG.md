@@ -2,7 +2,9 @@
 
 All notable changes to Kestryl are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [1.9.4] - 2026-12-01
+
+A startup check that works as intended again, and less in kestryl.exe for antivirus to misread.
 
 ### Changed
 - **Less for antivirus to misread in kestryl.exe.** Some scanners flagged 1.9.3 (generic and machine-learning detections). The published exe no longer contains the `--simulate` demo with its made-up malware (debug builds and `--features demo` still have it). The list of sites data thieves use and of Windows tools malware borrows moved into the compressed detection data. Ending a process and "Restart as administrator" now use Windows' own functions instead of `taskkill` and a PowerShell command. The browser dashboard's page is no longer stored a second time as plain text. The exe is about 230 KB smaller. On VirusTotal this did not change the remaining generic detections, which are being reported as false positives.
@@ -171,6 +173,8 @@ The first public release.
 - Setup installs per machine into Program Files.
 - Releases are built by GitHub Actions with SHA-256 checksums and build provenance attestations.
 
+[1.9.4]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.4
+[1.9.3]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.3
 [1.9.2]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.2
 [1.9.1]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.1
 [1.8.6]: https://github.com/HacanAle/Kestryl/releases/tag/v1.8.6
