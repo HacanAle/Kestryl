@@ -76,6 +76,10 @@ pub struct Config {
     pub profile: String,
     /// "Programs to review once" marked as seen: exe key -> what the file was then.
     pub reviewed: HashMap<String, String>,
+    /// Status rows marked Seen: check key -> what the row said then (it shows again when that changes).
+    pub status_seen: HashMap<String, String>,
+    /// The one-time check for a Cut off left by Kestryl <= 1.9.1 was done (see firewall_start).
+    pub legacy_cut_checked: bool,
     /// A note when a device shows up on your network for the first time.
     pub device_alerts: bool,
     /// Settings this version does not know (written by a newer or older Kestryl), kept as
@@ -187,6 +191,8 @@ impl Default for Config {
             profiles: vec![],
             profile: String::new(),
             reviewed: HashMap::new(),
+            status_seen: HashMap::new(),
+            legacy_cut_checked: false,
             device_alerts: true,
             extra: serde_json::Map::new(),
         }
@@ -198,6 +204,10 @@ fn local_appdata() -> PathBuf {
 }
 
 pub fn dir() -> PathBuf {
+    // Tests get a folder of their own: they used to write into the real log and data.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("kestryl-test-data-{}", std::process::id()));
+    }
     local_appdata().join("Kestryl")
 }
 
@@ -291,7 +301,8 @@ mod tests {
         assert!(!c.adblock.on && !c.ask.on && !c.web.on && !c.web.lan);
         assert_eq!(c.usage_day, 1);
         assert!(c.device_alerts);
-        assert_eq!(c.adblock.lists, vec!["oisd_small".to_string(), "pgl".to_string()]);
+        // OISD Small (63,000 names) is no longer on by default: too big for the hosts file.
+        assert_eq!(c.adblock.lists, vec!["pgl".to_string()]);
         assert_eq!(c.web.port, crate::web::DEFAULT_PORT);
     }
 }

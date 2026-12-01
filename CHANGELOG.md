@@ -2,6 +2,22 @@
 
 All notable changes to Kestryl are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.3] - 2026-12-01
+
+Ad blocking that can no longer take the internet down, and alerts that show what you already did.
+
+### Fixed
+- **Ad blocking warns before it can stop Windows' name lookups.** Windows reads the whole hosts file before it answers any name lookup, at every start and every change. With the bigger lists that took minutes (about 3 for 65,000 names), and with 140,000 names Windows' DNS Client stopped answering altogether: after a restart every program but Chrome had no internet. Only Peter Lowe's list (about 3,500 names) is on by default now, and **Use recommended** goes back to it. There is still no limit on names, but turning on any other list or your own asks first: it says the PC can lose internet for minutes or hang after a restart, and that slower PCs take longer. The page shows a red warning above 15,000 names.
+- **Ad-blocking lists are updated only when you ask.** Every rewrite of the hosts file makes Windows read the whole file again, with no name lookups meanwhile (up to a minute with big lists), and the bigger lists change every day. Lists are now downloaded only when you turn blocking on, tick a list or click **Update lists now**. A note next to that button says how long the internet can stall (a few seconds with the recommended list, up to a minute with big lists) and when: after every restart, and right after each change on the page. Only a list whose first download failed is tried again by itself, never in the first 10 minutes after Kestryl starts. Windows' name cache is emptied only for changes you make.
+- **Uninstall always removes the ad-blocking section.** When the hosts file was busy, uninstall gave up after 4 minutes and left it behind. It now waits a minute, then has the section removed at the next start of Windows, before anyone signs in.
+- **An old Cut off is undone by the update.** If Windows Firewall still blocks every outgoing connection the way Cut off in 1.9.1 or earlier left it (all three profiles, set on this PC, not by Group Policy), the first start of 1.9.3 sets it back once and says so. A block you set yourself later is left alone.
+- **Ask before connecting says it is on.** At every start with it on, an alert says programs not on the list are held back (its filters do not show in Windows Firewall). Turning it on or off, and *Only one program online*, are now written to the log.
+
+### New
+- **Alerts show what was done.** An alert whose program you blocked (from its pop-up, too), allowed, or trusted is greyed out with a **Blocked / Allowed / Trusted** tag, without its Block or Allow buttons. Remove the block and they come back.
+- **Seen** on Status: next to **Review** in *Action needed*. It hides the row until something new happens there (another alert, another program); the tiles and the list below still show every check, and **Show again** brings hidden rows back.
+- **Trusted** on the Blocking tab: every trusted program and destination, with **Untrust**.
+
 ## [1.9.2] - 2026-11-30
 
 Bug fixes for smooth performance.

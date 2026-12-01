@@ -24,6 +24,8 @@ mod usage;
 mod util;
 mod web;
 mod wfp;
+#[cfg(test)]
+mod incident_tests;
 
 use engine::{lock, Adapter, Alert, Engine, Shared, SigInfo};
 use serde_json::{json, Value};
@@ -96,7 +98,20 @@ fn flows(st: State<AppState>, pid: Option<u32>) -> Value {
 
 #[tauri::command]
 fn alerts(st: State<AppState>) -> Value {
-    serde_json::to_value(&lock(&st.eng).alerts).unwrap_or(Value::Null)
+    let e = lock(&st.eng);
+    // Each alert with what was done about it since ("blocked", "site_blocked", "allowed", "trusted" or ""), read
+    // from the blocks and lists as they are now: an alert answered from its pop-up shows as
+    // handled, and comes back with its buttons when the block is removed.
+    Value::Array(
+        e.alerts
+            .iter()
+            .map(|a| {
+                let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
+                v["done"] = json!(e.alert_done(a));
+                v
+            })
+            .collect(),
+    )
 }
 
 #[tauri::command]
@@ -1292,6 +1307,14 @@ fn adblock_custom(st: State<AppState>, url: String, on: Option<bool>, remove: Op
     Ok(if added { "List added. Downloading it…".into() } else { String::new() })
 }
 
+/// Back to the recommended lists (Peter Lowe's only); your own lists and names stay as they are.
+#[tauri::command]
+fn adblock_recommended(st: State<AppState>) -> Res<String> {
+    adblock_change(&st.eng, |c| c.lists = adblock::Cfg::default().lists);
+    adblock::REFRESH_NOW.store(true, Ordering::Relaxed);
+    Ok("Using the recommended list: Peter Lowe's.".into())
+}
+
 /// Your own names: kind "block" or "allow".
 #[tauri::command]
 fn adblock_name(st: State<AppState>, kind: String, name: String, add: bool) -> Res<String> {
@@ -1322,10 +1345,14 @@ fn adblock_refresh() -> Res<String> {
     Ok("Downloading the lists again…".into())
 }
 
-/// Ad blocking in the background: applies changes, re-applies after a pause, refreshes lists daily.
+/// Ad blocking in the background: applies changes, re-applies after a pause, downloads lists
+/// you asked for. Lists are never updated by themselves (adblock::refresh).
 fn adblock_loop(eng: Shared) {
     std::thread::sleep(Duration::from_secs(4));
-    let mut last_refresh = 0u64;
+    // Only a list that was never downloaded (the download failed when you ticked it) is fetched
+    // by itself: 10 minutes after the start, then hourly. Not at once: right after signing in
+    // Windows' DNS Client is still reading the hosts file it loaded at boot.
+    let mut last_refresh = now_ms().saturating_sub(3600 * 1000) + 10 * 60 * 1000;
     let mut first = true;
     // A write that failed (the file held by another program) is tried again: 5 s, 10 s, ... 1 min.
     let mut retry_at = 0u64;
@@ -1342,8 +1369,11 @@ fn adblock_loop(eng: Shared) {
             (e.cfg.adblock.clone(), e.elevated, e.sim)
         };
         let force = adblock::REFRESH_NOW.swap(false, Ordering::Relaxed);
-        let mut apply = adblock::APPLY_NOW.swap(false, Ordering::Relaxed) || first || (retry_at != 0 && now >= retry_at);
-        if !sim && cfg.on && (force || now >= last_refresh + 6 * 3600 * 1000) {
+        let asked = adblock::APPLY_NOW.swap(false, Ordering::Relaxed);
+        let mut apply = asked || first || (retry_at != 0 && now >= retry_at);
+        // Windows' name cache is emptied only for changes you make (so they apply at once).
+        let flush = asked || force;
+        if !sim && cfg.on && (force || now >= last_refresh + 3600 * 1000) {
             last_refresh = now;
             let (errs, changed) = adblock::refresh(&cfg, force);
             for (k, e) in &errs {
@@ -1363,11 +1393,35 @@ fn adblock_loop(eng: Shared) {
             }
         }
         if apply && !sim {
-            first = false;
+            let was_first = std::mem::replace(&mut first, false);
             let active = cfg.on && cfg.paused_until <= now;
-            let (names, capped, per) = if active { adblock::build(&cfg) } else { (Vec::new(), false, Vec::new()) };
+            let (names, per) = if active { adblock::build(&cfg) } else { (Vec::new(), Vec::new()) };
+            // Automatic applies (start, list downloads, retries) wait for a real change, at most
+            // one write a day (adblock::due); what you change is written at once.
+            let current = std::fs::read(adblock::hosts_path()).unwrap_or_default();
+            let wait = if asked || force { Ok(()) } else { adblock::due(&current, &names, cfg.written, now) };
+            let mut kept: Option<HashSet<String>> = None;
             // Without administrator rights nothing is written; an existing section stays as it is.
-            let res = if elevated { adblock::write(&names) } else if active { Err("Needs administrator rights: use \"Restart as administrator\" at the top.".into()) } else { Ok(()) };
+            let res = if let Err(why) = wait {
+                if why != "nothing to write" && why != "no change" {
+                    log(&format!("adblock: hosts file left as it is ({why}); {} names would change it", names.len()));
+                }
+                kept = adblock::section_names(&current);
+                Ok(())
+            } else if elevated {
+                adblock::write(&names, flush).map(|written| {
+                    if written {
+                        log(&format!("adblock: hosts section now {} names{}", names.len(), if names.len() > adblock::BIG { " (above the warning level)" } else { "" }));
+                        let mut e = lock(&eng);
+                        e.cfg.adblock.written = now;
+                        e.dirty_cfg = true;
+                    }
+                })
+            } else if active {
+                Err("Needs administrator rights: use \"Restart as administrator\" at the top.".into())
+            } else {
+                Ok(())
+            };
             let res = match res {
                 Err(e) if elevated => {
                     retry_at = now + retry_gap;
@@ -1381,7 +1435,18 @@ fn adblock_loop(eng: Shared) {
                     r
                 }
             };
-            let set: HashSet<String> = if res.is_ok() { names.iter().cloned().collect() } else { lock(&eng).adblock.as_ref().clone() };
+            // Kestryl looks after the hosts file again: a cleanup an uninstall left for the next
+            // start (then a reinstall or an update before the restart) is not needed.
+            if was_first && elevated {
+                adblock::cancel_boot_cleanup();
+            }
+            // What is in force: the names written, or the ones left in the file.
+            let set: HashSet<String> = match (&res, kept) {
+                (Ok(()), Some(k)) => k,
+                (Ok(()), None) => names.iter().cloned().collect(),
+                _ => lock(&eng).adblock.as_ref().clone(),
+            };
+            let shown = set.len();
             let mut e = lock(&eng);
             let errs: Vec<(String, String)> = e.adblock_applied.per.iter().filter(|p| !p.3.is_empty() && p.3 != "not downloaded yet").map(|p| (p.0.clone(), p.3.clone())).collect();
             e.adblock_names = set.len();
@@ -1392,7 +1457,7 @@ fn adblock_loop(eng: Shared) {
                     p.3 = err;
                 }
             }
-            e.adblock_applied = adblock::Applied { t: now, names: names.len(), capped, err: res.err().unwrap_or_default(), per };
+            e.adblock_applied = adblock::Applied { t: now, names: shown, err: res.err().unwrap_or_default(), per };
         }
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(500));
@@ -1422,6 +1487,7 @@ fn ask_state(st: State<AppState>) -> Value {
 fn ask_set(st: State<AppState>, on: bool) -> Res<String> {
     need_admin(&st.eng)?;
     let mut e = lock(&st.eng);
+    log(&format!("ask before connecting: {}", if on { "on" } else { "off" }));
     if on {
         let n = e.ask_start();
         Ok(format!("Ask before connecting is on. {n} programs Kestryl has already seen are allowed; any other program is held back until you answer its pop-up."))
@@ -1479,6 +1545,7 @@ async fn only_start(st: State<'_, AppState>, exe: String, minutes: u64, folder: 
         e.wfp_dirty = true;
         return Err(err);
     }
+    log(&format!("only one program online: {exe}{}{}", if folder { " and its folder" } else { "" }, if minutes == 0 { String::new() } else { format!(", {minutes} min") }));
     // Filters only stop new connections: close the others' open ones.
     let keep: HashSet<u32> = {
         let e = lock(&st.eng);
@@ -1498,6 +1565,7 @@ async fn only_stop(st: State<'_, AppState>) -> Res<String> {
         e.wfp_request()
     };
     bg(move || wfp::set_seq(seq, &plan, held_tx())).await?;
+    log("only one program online: ended");
     Ok("Every program can go online again. Apps whose connections were cut retry on their own and may need a moment; reload a web page to reconnect it right away.".into())
 }
 
@@ -1835,6 +1903,24 @@ fn web_open(st: State<AppState>) -> Res<()> {
 
 // ------------------------------------------------------------------ review, issues
 
+/// Status, "Action needed": Seen hides a row until what it says changes (`sig`: the row's text,
+/// which counts what is new). None shows it again.
+#[tauri::command]
+fn status_seen(st: State<AppState>, key: String, sig: Option<String>) -> Res<String> {
+    let mut e = lock(&st.eng);
+    match sig {
+        Some(s) => {
+            e.cfg.status_seen.insert(key, s);
+        }
+        None if key.is_empty() => e.cfg.status_seen.clear(),
+        None => {
+            e.cfg.status_seen.remove(&key);
+        }
+    }
+    e.dirty_cfg = true;
+    Ok(String::new())
+}
+
 /// "Programs to review once": mark as seen (or not). A changed file comes back.
 #[tauri::command]
 fn review_seen(st: State<AppState>, keys: Vec<String>, on: bool) -> Res<String> {
@@ -2089,8 +2175,40 @@ fn firewall_start(eng: &Shared) {
         Err(err) => log(&format!("reading firewall rules failed: {err}")),
     }
     // Windows Firewall blocking every outgoing connection by default: most often the Cut off
-    // of Kestryl 1.9.1 or earlier, still on after a restart. Kestryl does not change it by
-    // itself (some people set it on purpose), but says so at once, with the way back.
+    // of Kestryl 1.9.1 or earlier, still on after a restart. Once, at the first start of this
+    // version as administrator, Kestryl sets back what that Cut off left: all three profiles on
+    // Block in the PC's own settings (one set by Group Policy, or on one profile only, is left
+    // alone). After that it never changes it by itself (some people set it on purpose), but
+    // says so at once, with the way back.
+    let first_check = is_elevated() && !lock(eng).cfg.legacy_cut_checked;
+    if first_check {
+        let cut = lock(eng).cut_off;
+        if cut && firewall::outbound_block_left_by_old_cut_off() {
+            match firewall::restore_outbound() {
+                Ok(()) => {
+                    log("cut off of Kestryl 1.9.1 or earlier found at start: Windows Firewall's default for outgoing connections set back to allow");
+                    if let Ok(v) = firewall::list() {
+                        lock(eng).set_blocks(&v);
+                    }
+                    lock(eng).raise_sys(
+                        now_ms(),
+                        detect::Finding {
+                            rule: "fw_cut_off",
+                            sev: 1,
+                            title: "Internet restored: an old Cut off was still on".into(),
+                            why: "Windows Firewall was still blocking every outgoing connection, as Kestryl's Cut off did up to version 1.9.1 (it outlived Kestryl and restarts). Kestryl set it back to Windows' default once, at the first start of this version. Cut off now ends by itself when Kestryl quits or the PC restarts.".into(),
+                            group: "fw_cut_off_fixed".into(),
+                        },
+                        "Windows Firewall",
+                    );
+                }
+                Err(err) => log(&format!("setting back an old cut off failed: {err}")),
+            }
+        }
+        let mut e = lock(eng);
+        e.cfg.legacy_cut_checked = true;
+        e.dirty_cfg = true;
+    }
     {
         let mut e = lock(eng);
         if e.cut_off {
@@ -2114,10 +2232,25 @@ fn firewall_start(eng: &Shared) {
         if let Err(err) = firewall::set_enabled(&off, false).and_then(|_| firewall::set_enabled(&on, true)) {
             log(&format!("block profiles: {err}"));
         }
-        // Ask before connecting survives a restart (its filters ended with the last run).
+        // Ask before connecting survives a restart (its filters ended with the last run). Said at
+        // once: its filters do not show in Windows Firewall, and a hidden start at sign-in left
+        // programs offline with nothing on screen saying why.
         let mut e = lock(eng);
         if e.cfg.ask.on {
             e.wfp_dirty = true;
+            let n = e.cfg.ask.allowed.len();
+            log(&format!("ask before connecting: on at start ({n} programs allowed)"));
+            e.raise_sys(
+                now_ms(),
+                detect::Finding {
+                    rule: "ask_on_at_start",
+                    sev: 2,
+                    title: "Ask before connecting is on: new programs are held back".into(),
+                    why: format!("Only the {n} programs on your list and Windows' own programs may go online; any other program waits for your answer in Kestryl. If programs have no internet, turn Ask before connecting off in Settings."),
+                    group: "ask_on_at_start".into(),
+                },
+                "Kestryl",
+            );
         }
     }
 }
@@ -2564,6 +2697,7 @@ pub fn run() {
             adblock_state,
             adblock_set,
             adblock_list,
+            adblock_recommended,
             adblock_custom,
             adblock_name,
             adblock_pause,
@@ -2592,6 +2726,7 @@ pub fn run() {
             web_new_key,
             web_open,
             review_seen,
+            status_seen,
             open_link
         ])
         .setup(move |app| {

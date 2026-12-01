@@ -200,12 +200,32 @@ Remove any rule on the Blocking tab.
 
 Pick lists of ad, tracking and malware servers; Kestryl writes their names into a section of its own in Windows' hosts file (between two marker lines), so Windows answers them with `0.0.0.0` for every program, also while Kestryl is closed.
 
-- **Lists**: OISD Small and Peter Lowe's list (recommended, on by default, about 65,000 names together), EasyPrivacy, 1Hosts Lite, StevenBlack Unified, HaGeZi Light and the AdGuard DNS filter (very large). Downloaded once a day straight from their publishers.
+- **Lists**: Peter Lowe's list (recommended, on by default, about 3,500 names), OISD Small, EasyPrivacy, 1Hosts Lite, StevenBlack Unified, HaGeZi Light and the AdGuard DNS filter. **Use recommended** above the lists goes back to Peter Lowe's list alone (your own lists and names stay). Downloaded straight from their publishers **only when you ask**: when you turn blocking on, tick a list or click **Update lists now**. Lists are never updated by themselves (only a list whose first download failed is tried again, hourly, starting 10 minutes after Kestryl starts). Your changes apply at once.
+- **When the internet can stall for a while.** Each time the hosts file changes, Windows reads all of it again, and programs can have no internet meanwhile: a few seconds with the recommended list, minutes with big lists (see below). It happens after every restart of the PC, and right after you update the lists, turn blocking on or off, pick lists, add or remove a name (also **Allow**), and pause or resume (also when a pause ends by itself). The page says so next to **Update lists now**.
 - **Your own lists**: the https:// address of a hosts file, a plain list of names or an adblock DNS list (`||name^`).
 - **Always block / Never block**: single names. **Blocked today** shows the names programs asked for most, with **Allow** to let one through when a site breaks.
 - **Pause** for 10 minutes or an hour, then it comes back by itself.
 
-The hosts file has no wildcards, so a list entry blocks that exact name. Names Windows, Microsoft Defender and Kestryl need are never written (Defender reports a hosts file that blocks Microsoft's own servers). Lists with more than about 120,000 names together can slow Windows' name lookups down. Turning blocking off, or uninstalling Kestryl, removes Kestryl's section; your own lines in the hosts file are never touched. A copy of the file as it was before Kestryl first changed it is kept as `hosts.before-kestryl` in the data folder. Some antivirus programs protect the hosts file; allow Kestryl there if it says it could not write it.
+The hosts file has no wildcards, so a list entry blocks that exact name. Names Windows, Microsoft Defender and Kestryl need are never written (Defender reports a hosts file that blocks Microsoft's own servers). Turning blocking off, or uninstalling Kestryl, removes Kestryl's section; your own lines in the hosts file are never touched. A copy of the file as it was before Kestryl first changed it is kept as `hosts.before-kestryl` in the data folder. Some antivirus programs protect the hosts file; allow Kestryl there if it says it could not write it. If the file is busy when you uninstall, Kestryl's lines are removed at the next start of Windows instead.
+
+### Big lists can hang Windows after a restart
+
+Before Windows answers any name lookup, its DNS Client reads the whole hosts file: at every start of the PC and every time the file changes. The more names in it, the longer every program waits, and apps say "no internet" meanwhile. **Kestryl does not limit the number of names**: it writes every name of every list you pick. On a test PC:
+
+| Names in the hosts file | Programs without internet after a restart |
+|---|---|
+| about 3,500 (Peter Lowe's list, recommended) | a few seconds |
+| 20,000 | about 40 seconds, sometimes up to a minute |
+| 65,000 | about 3 minutes |
+| about 140,000 | Windows' name lookups **hung**: every program but Chrome had no internet until the lists were removed |
+
+**How long it takes depends on the PC.** Reading the file is work for the processor and the disk, so a slower PC takes longer than these times. The same wait comes after every change Kestryl makes to the file.
+
+That's why only Peter Lowe's list is on by default, why turning on any other list (or your own) asks first with this warning, and why the page shows a red warning above 15,000 names. If the internet stops working after a restart, open Kestryl and turn ad blocking off or click **Use recommended**; Chrome usually still works meanwhile.
+
+### Big lists: how AdGuard and others do it
+
+Apps that block millions of names do not use the hosts file. AdGuard for Windows installs a network driver and answers name lookups itself, from rules kept in memory (with wildcards). Filtering DNS services such as AdGuard DNS, NextDNS or Quad9 do the same on their servers, and Windows 11 can use them with encrypted DNS (Settings → Network & internet → your connection → DNS server assignment). The cost: a driver on your PC, or your lookups going to their server. They work alongside Kestryl. If you use one, turn Kestryl's ad blocking off so names are not blocked twice.
 
 ## Ask before connecting
 
@@ -316,7 +336,7 @@ Everything lives in `%LOCALAPPDATA%\Kestryl\`:
 | `usage.json` | Data use per program for the last 13 periods |
 | `devices.json` | Devices seen on each network, with the names you gave them |
 | `oui.txt` | Wireshark's hardware-address vendor list, refreshed monthly |
-| `adblock\*.txt` | Downloaded ad and tracker lists, refreshed daily |
+| `adblock\*.txt` | Downloaded ad and tracker lists, updated when you ask |
 | `hosts.before-kestryl` | The hosts file as it was before Kestryl's ad blocking first changed it |
 | `kestryl.log` | Errors only |
 

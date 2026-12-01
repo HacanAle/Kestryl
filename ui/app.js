@@ -74,6 +74,7 @@ const RULES = {
   decrypt_session: 'HTTPS decryption started or ended',
   decrypt_password: 'HTTPS decryption password',
   ask_connect: 'New programs asking to go online',
+  ask_on_at_start: 'Ask before connecting on at start',
   data_limit: 'Data limits',
   only_app: 'Only one program online',
   block_shared: 'Shared addresses left out of a website block',
@@ -798,7 +799,7 @@ document.addEventListener('click', e => {
 
 async function loadAlerts(force) {
   const list = await invoke('alerts');
-  const sig = list.map(a => `${a.id}.${a.last}.${a.read}.${a.count}`).join('|') + state.alertSev;
+  const sig = list.map(a => `${a.id}.${a.last}.${a.read}.${a.count}.${a.done}`).join('|') + state.alertSev;
   state.alerts = list;
   // Rendering the list marks the selected alert read, so only do it on the Alerts page.
   if (state.tab !== 'alerts') { state.alertSig = ''; return; }
@@ -806,6 +807,14 @@ async function loadAlerts(force) {
   state.alertSig = sig;
   renderAlerts();
 }
+
+// What was done about an alert since (from the backend, as things are now).
+const DONE = {
+  blocked: { tag: 'Blocked', say: a => `You blocked ${a.name}: it can no longer go online. Remove the block on the Blocking tab to undo.` },
+  site_blocked: { tag: 'Site blocked', say: a => `You blocked ${a.domain}. Remove the block on the Blocking tab to undo.` },
+  allowed: { tag: 'Allowed', say: a => `You allowed ${a.name} to go online. Settings, Ask before connecting, lists the programs allowed.` },
+  trusted: { tag: 'Trusted', say: a => `You trust ${a.name}: it raises no alerts. Stop trusting it on the Blocking tab.` },
+};
 
 function renderAlerts() {
   const n = v => state.alerts.filter(a => !v || a.sev === v).length;
@@ -818,8 +827,8 @@ function renderAlerts() {
   if (!rows.some(a => a.id === state.alertSel)) state.alertSel = rows[0].id;
   const a = rows.find(x => x.id === state.alertSel);
   if (!a.read) { a.read = true; invoke('alert_read', { id: a.id }); }
-  const list = rows.map(x => `<div class="ai ${x.id === a.id ? 'on' : ''} ${x.read ? '' : 'unread'}" data-id="${x.id}" data-t="sel">
-      <div class="l1"><span class="sv s${x.sev}">${SEV[x.sev]}${x.count > 1 ? ` · ×${x.count}` : ''}</span><span class="num">${ago(x.last)}</span></div>
+  const list = rows.map(x => `<div class="ai ${x.id === a.id ? 'on' : ''} ${x.read ? '' : 'unread'} ${x.done ? 'done' : ''}" data-id="${x.id}" data-t="sel">
+      <div class="l1"><span class="sv s${x.sev}">${SEV[x.sev]}${x.count > 1 ? ` · ×${x.count}` : ''}${x.done ? `<span class="tag ok dn">${DONE[x.done].tag}</span>` : ''}</span><span class="num">${ago(x.last)}</span></div>
       <div class="t">${esc(x.title)}</div>
       <div class="w">${x.sim ? '<span class="sim">simulated · </span>' : ''}${esc(x.name)}${destOf(x) ? ' · ' + esc(destOf(x)) : ''}</div></div>`).join('');
   const dest = a.domain || a.ip ? `${esc(a.domain || a.ip)}${a.domain && a.ip ? ' <span class="sub mono adv">' + esc(a.ip) + '</span>' : ''}${a.port ? ' <span class="sub adv">port ' + a.port + '</span>' : ''}` : '';
@@ -828,6 +837,7 @@ function renderAlerts() {
   const detail = `<div class="adh"><span class="chip ${a.sev === 3 ? 'bad' : a.sev === 2 ? 'warn' : ''}">${SEV[a.sev]}</span>
       <span class="muted num">${new Date(a.last).toLocaleString()}${a.count > 1 ? ` · ${a.count} times since ${new Date(a.t).toLocaleString()}` : ''}${a.sim ? ' · simulated' : ''}</span></div>
     <h2>${esc(a.title)}</h2>
+    ${a.done ? `<div class="donebar"><span class="tag ok">${DONE[a.done].tag}</span><span>${esc(DONE[a.done].say(a))}</span>${a.done === 'allowed' ? '' : '<button class="btn sm" data-t="blocking">Open Blocking</button>'}</div>` : ''}
     <p class="why">${esc(a.why)}</p>
     <dl class="kv">
       ${a.system ? `<dt>About</dt><dd>${esc(a.name)}</dd>` : `<dt>Program</dt><dd class="mono">${esc(a.exe || a.name)}${a.pid ? ` <span class="sub adv">pid ${a.pid}</span>` : ''}</dd>
@@ -845,15 +855,15 @@ function renderAlerts() {
     <div class="actions">
       ${a.rule === 'update' ? `${(state.update || {}).can_install ? '<button class="btn primary" data-t="upd-install">Update now</button>' : ''}<button class="btn" data-t="upd-page">${(state.update || {}).can_install ? 'Release page' : 'Open download page'}</button>` : ''}
       ${a.system && a.rule !== 'update' ? '<button class="btn" data-t="status">Open Status</button>' : ''}
-      ${a.rule === 'ask_connect' ? '<button class="btn primary" data-t="ask-allow">Allow</button><button class="btn dangerf" data-t="ask-block">Block</button>' : ''}
-      ${a.exe && a.rule !== 'ask_connect' ? '<button class="btn dangerf" data-t="app">Block app</button>' : ''}
-      ${a.domain ? `<button class="btn danger" data-t="dom">Block ${esc(a.domain)}</button>` : ''}
+      ${a.rule === 'ask_connect' && !a.done ? '<button class="btn primary" data-t="ask-allow">Allow</button><button class="btn dangerf" data-t="ask-block">Block</button>' : ''}
+      ${a.exe && a.rule !== 'ask_connect' && a.done !== 'blocked' ? '<button class="btn dangerf" data-t="app">Block app</button>' : ''}
+      ${a.domain && a.done !== 'site_blocked' ? `<button class="btn danger" data-t="dom">Block ${esc(a.domain)}</button>` : ''}
       ${a.ip ? `<button class="btn danger adv" data-t="ip">Block ${esc(a.ip)}</button>` : ''}
       ${a.ip ? '<button class="btn adv" data-t="info">IP info</button>' : ''}
       ${a.rule === 'decrypt_session' || a.rule === 'decrypt_password' ? '<button class="btn adv" data-t="decrypt">Open Decrypt</button>' : ''}
       ${a.domain || a.ip ? '<button class="btn" data-t="tdest">Trust destination</button>' : ''}
       ${a.pid > 4 ? '<button class="btn" data-t="kill">End process</button>' : ''}
-      ${a.system ? '' : '<button class="btn" data-t="trust">Trust this app</button>'}
+      ${a.system || a.done === 'trusted' || a.done === 'blocked' ? '' : '<button class="btn" data-t="trust">Trust this app</button>'}
       <button class="btn" data-t="mute">Mute "${esc(RULES[a.rule] || a.rule)}"</button>
       ${a.exe ? '<button class="btn" data-t="show">Show file</button>' : ''}
       <button class="btn" data-t="dismiss">Dismiss</button>
@@ -908,6 +918,7 @@ $('#alert-list').onclick = async e => {
     loadAlerts(true);
   }
   if (t === 'status') switchTab('status');
+  if (t === 'blocking') switchTab('blocked');
   if (t === 'decrypt') switchTab('decrypt');
   if (t === 'upd-install') updateInstall(el);
   if (t === 'upd-page') invoke('update_open_page').catch(err => flash(String(err), true));
@@ -1257,6 +1268,25 @@ const untilText = t => {
   return m < 60 ? `in ${m} min` : m < 1440 ? `in ${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} min` : `in ${Math.round(m / 1440)} day${Math.round(m / 1440) === 1 ? '' : 's'}`;
 };
 
+// Trusted programs and destinations (they raise no alerts), with Untrust, on the Blocking tab:
+// next to the blocks, as the other half of "what Kestryl lets through without asking".
+function trustedPanel() {
+  const s = state.settings;
+  if (!s) return '';
+  const apps = s.trusted || [], dests = s.trusted_dests || [];
+  const n = apps.length + dests.length;
+  const row = (key, name, sub, attr) => `<tr data-trust-row="${esc(key)}"><td><b>${esc(name)}</b><div class="sub mono wrap">${esc(sub)}</div></td><td class="r"><button class="btn sm" ${attr}="${esc(key)}" title="Watch it again: alerts come back">Untrust</button></td></tr>`;
+  return `<div class="panel sec" id="blk-trusted">
+      <div class="sech">Trusted <small class="muted" style="font-weight:400">${n || ''}</small></div>
+      <p class="sd">Programs and destinations you trusted raise no alerts${dests.length ? ', and traffic to trusted destinations is hidden' : ''}. Untrust one to watch it again.</p>
+      ${n > 8 ? '<div class="addrow"><input type="text" data-trust-q placeholder="Filter" spellcheck="false" style="width:260px" data-keep></div>' : ''}
+      ${n ? `<div class="box" data-keep-scroll style="max-height:320px"><table class="grid"><tbody>
+        ${apps.map(t => row(t, t.split('\\').pop(), 'Program · ' + t, 'data-untrust-app')).join('')}
+        ${dests.map(t => row(t.target, t.target, isIpTarget(t.target) ? (t.target.includes('/') ? 'IP range' : 'IP address') : 'Website and its subdomains', 'data-untrust-dest')).join('')}
+      </tbody></table></div>` : '<div class="empty">Nothing trusted. Trust a program or destination from an alert, a connection or Activity.</div>'}
+    </div>`;
+}
+
 function renderBlocked() {
   const r = state.rules;
   if (!r) { setHtml($('#blocked'), '<div class="empty">Loading…</div>'); return; }
@@ -1348,6 +1378,7 @@ function renderBlocked() {
           <td><select data-exp="${esc(x.id)}"><option value="keep" selected>${exp[x.id] ? untilText(exp[x.id]) : 'Never'}</option>${DURATIONS.map(([m, l]) => `<option value="${m}">${m ? 'In ' + l : 'Never (keep it)'}</option>`).join('')}</select></td>
           <td class="r"><button class="btn sm" data-id="${esc(x.id)}">Remove</button></td></tr>`).join('')}</tbody></table>` : '<div class="empty">Nothing blocked yet. Block from an alert, a program, or a connection.</div>'}
     </div>
+    ${trustedPanel()}
   </div>`);
   $('#lockdown').onclick = async e => { if (await act('set_lockdown', { on: !r.lockdown }, e.currentTarget)) loadRules(); };
   const go = async () => {
@@ -1366,6 +1397,10 @@ function renderBlocked() {
   $('#manual-go').onclick = go;
   $('#manual').onkeydown = e => { if (e.key === 'Enter') go(); };
   $$('#blocked button[data-id]').forEach(b => (b.onclick = async () => { if (await act('unblock', { id: b.dataset.id }, b)) loadRules(); }));
+  // Trusted: Untrust puts the program or destination back under watch.
+  $$('#blocked [data-untrust-app]').forEach(b => (b.onclick = async () => { await trust(b.dataset.untrustApp, false, b); renderBlocked(); }));
+  $$('#blocked [data-untrust-dest]').forEach(b => (b.onclick = async () => { if (await act('untrust_dest', { target: b.dataset.untrustDest }, b)) { await loadSettings(); renderBlocked(); } }));
+  $$('#blocked [data-trust-q]').forEach(i => (i.oninput = () => { const q = i.value.trim().toLowerCase(); $$('#blocked [data-trust-row]').forEach(r => (r.hidden = !!q && !r.dataset.trustRow.toLowerCase().includes(q))); }));
   $$('#blocked [data-an]').forEach(c => (c.onchange = async () => {
     const it = an.find(i => i.id === c.dataset.an);
     const on = c.checked;
@@ -1417,6 +1452,7 @@ async function loadSettings() {
   state.ask = await invoke('ask_state').catch(() => state.ask);
   state.web = await invoke('web_state').catch(() => state.web);
   if (state.tab === 'settings') renderSettings();
+  if (state.tab === 'blocked') renderBlocked(); // its Trusted list
 }
 
 const SNAV = [['set-alerts', 'Alerts'], ['set-protect', 'Protection'], ['set-ask', 'Ask before connecting'], ['set-intel', 'Threat lists'], ['set-safe', 'Known-safe services'], ['set-geo', 'Country data'], ['set-theme', 'Theme'], ['set-tdest', 'Trusted IPs and domains'],
@@ -2339,19 +2375,29 @@ function renderStatus() {
   if (state.tab === 'status') setHtml($('#head-acts'), `<button class="btn" data-sa="recheck" ${state.checking ? 'disabled' : ''}>${state.checking ? 'Checking…' : 'Check again'}</button>`);
   if (!s) { box.innerHTML = '<div class="empty">Loading…</div>'; return; }
   const C = statusChecks(s);
-  const bad = C.filter(c => c.level === 'bad'), warn = C.filter(c => c.level === 'warn');
+  // Seen: a row stays out of "Action needed" until what it says changes (a new alert, another
+  // program, ...). The tiles and the list below still show every check as it is.
+  const first = t => t.replace(/<[^>]+>/g, '').split('. ')[0].replace(/\.+$/, '');
+  // What the row says, minus what ticks by itself (times, durations, sizes, "updated 1m ago"),
+  // so a row comes back for something new, not because a clock moved.
+  const seenSig = c => `${c.level}|${c.st}|${first(c.text).replace(/\d+([.,]\d+)?\s*(s|m|h|d|min|mins|minutes?|hours?|days?|bytes|B|KB|MB|GB|TB)\b(\s+ago)?/gi, '#')}`;
+  const seenMap = s.status_seen || {};
+  const isSeen = c => seenMap[c.key] === seenSig(c);
+  const bad = C.filter(c => c.level === 'bad' && !isSeen(c)), warn = C.filter(c => c.level === 'warn' && !isSeen(c));
+  const nSeen = C.filter(c => c.level !== 'ok' && isSeen(c)).length;
   const pending = !s.audit_t && !s.audit_error;
   const n = bad.length + warn.length;
   const [cls, head, lead] = bad.length
     ? ['bad', 'Action needed', `${n === 1 ? 'One thing' : plural(n, 'thing')} on this PC ${n === 1 ? 'needs' : 'need'} your attention. Everything else Kestryl checks looks normal.`]
     : warn.length ? ['warn', 'Worth a look', `${n === 1 ? 'One thing is' : plural(n, 'thing') + ' are'} worth a look. Often fine: you may have set ${n === 1 ? 'it' : 'them'} up yourself.`]
     : pending ? ['wait', 'Checking…', 'Network monitoring is running; the Windows security check takes a few seconds.']
+    : nSeen ? ['ok', 'Nothing new', `${nSeen === 1 ? 'One thing you marked as seen is' : plural(nSeen, 'thing') + ' you marked as seen are'} unchanged; ${nSeen === 1 ? 'it comes' : 'they come'} back here when something new happens. The tiles below still show every check.`]
     : ['ok', 'All clear', 'Everything Kestryl checks looks normal right now.'];
-  const first = t => t.replace(/<[^>]+>/g, '').split('. ')[0].replace(/\.+$/, '');
   const att = [...bad, ...warn].slice(0, 4).map(c => `<div class="att"><span class="chip ${c.level === 'bad' ? 'bad' : 'warn'}">${c.level === 'bad' ? 'Act now' : 'Check'}</span>
       <div data-pop="${esc(`${c.title}: ${c.st}\n${first(c.text)}.`)}"><b>${esc(c.title)}: ${esc(c.st)}</b><small>${esc(first(c.text))}</small></div>
-      <button class="btn ${c.level === 'bad' ? 'primary' : ''}" data-sa="go" data-v="${c.key}">Review</button></div>`).join('') +
+      <div class="atb"><button class="btn ${c.level === 'bad' ? 'primary' : ''}" data-sa="go" data-v="${c.key}">Review</button><button class="btn" data-sa="seen-row" data-v="${c.key}" data-sig="${esc(seenSig(c))}" title="Hide from Action needed until something new happens here">Seen</button></div></div>`).join('') +
     (n > 4 ? `<div class="att calm"><span></span><div><small>and ${n - 4} more below</small></div></div>` : '') ||
+    (nSeen ? `<div class="att calm"><span class="chip ok">Seen</span><div><b>${plural(nSeen, 'thing')} marked as seen</b><small>Hidden here until something changes.</small></div><button class="btn" data-sa="seen-reset">Show again</button></div>` : '') ||
     `<div class="att calm"><span class="chip ok">OK</span><div><b>Nothing needs you right now</b><small>${C.length} checks: traffic, known malware servers, passwords and files, camera, remote access, antivirus, firewall, startup programs and Windows settings.</small></div></div>`;
   const ph = (s.today && s.today.prog_hours) || [];
   const html = `
@@ -2393,6 +2439,8 @@ async function statusClick(e) {
     }
   }
   if (d.sa === 'alert') openAlert(+d.id);
+  if (d.sa === 'seen-row' && (await act('status_seen', { key: d.v, sig: d.sig }, b))) loadStatus(true);
+  if (d.sa === 'seen-reset' && (await act('status_seen', { key: '', sig: null }, b))) loadStatus(true);
   if (d.sa === 'show') reveal(d.v);
   if (d.sa === 'block' && (await blockApp(d.v, null, d.v.split('\\').pop(), b))) loadStatus(true);
   if (d.sa === 'trust' && (await act('trust', { exeKey: d.v.toLowerCase(), on: true }, b))) loadStatus(true);
@@ -2829,18 +2877,20 @@ function renderAdblock() {
       '<b>How</b>: Kestryl writes the names on the lists you pick into Windows\' hosts file, in a section of its own. Windows then answers them with 0.0.0.0, so ads and trackers never load. It keeps working while Kestryl is closed. Turning it off, or uninstalling Kestryl, removes the section again; your own lines in the file are never touched.',
       '<b>Exact names</b>: the hosts file has no wildcards, so a list entry blocks that name, not every name under it. Lists are made with that in mind.',
       'Names Windows, Microsoft Defender and Kestryl need (Windows Update, Microsoft sign-in, certificate checks, GitHub) are never written: Defender reports a hosts file that blocks Microsoft\'s own servers.',
-      '<b>Big lists</b> (over about 120,000 names) can make Windows\' name lookups slower. The recommended two together are about 65,000.',
+      '<b>Why big lists are slow</b>: before Windows answers any name lookup it reads the whole hosts file, at every start of the PC and every time the file changes. The more names, the longer every program waits: pages load slowly, and apps say "no internet" for a while after a restart or a list update. On a test PC 20,000 names took about 40 seconds, 65,000 about 3 minutes, and 140,000 stopped its name lookups altogether after restart. A slower PC takes longer. Kestryl does not limit the number of names: it warns, and asks before you turn on another list.',
+      '<b>Need big lists?</b> Apps like AdGuard do not use the hosts file: AdGuard for Windows installs a network driver and answers name lookups itself from rules kept in memory, and filtering DNS services (AdGuard DNS, NextDNS, Quad9) do it on their servers. That handles millions of rules and wildcards, at the cost of a driver on the PC or your lookups going to their server. They work alongside Kestryl; if you use one, turn Kestryl\'s ad blocking off so names are not blocked twice.',
       'Browsers with "Secure DNS" (DNS over HTTPS) still read the hosts file first, so blocking keeps working. Some antivirus programs protect the hosts file; if Kestryl cannot write it, allow Kestryl there.',
-      'Lists are downloaded straight from their publishers once a day; nothing about this PC is sent.',
+      '<b>Updates only when you ask</b>: lists are downloaded straight from their publishers when you turn blocking on, tick a list or click <b>Update lists now</b>, never by themselves; nothing about this PC is sent. Every change to the hosts file makes Windows read it again: with big lists, programs can have no internet for up to a minute after each change and after every restart.',
     ])}`;
   if (!v) { setHtml($('#adblock'), head + `<div class="empty">${esc(state.abErr || 'Loading…')}</div>`); return; }
   const a = v.applied || {};
   const paused = v.paused_until > Date.now();
   const total = (v.lists || []).filter(l => l.on).reduce((x, l) => x + (l.n || l.approx), 0) + (v.custom || []).filter(c => c.on).reduce((x, c) => x + c.n, 0);
   const st = v.stats || {};
-  const status = !v.on ? 'Off: nothing is blocked' : paused ? `Paused until ${clockShort(v.paused_until)}` : a.err ? `<span class="err-text">${esc(a.err)}</span>` : a.t ? `Blocking <b>${(a.names || 0).toLocaleString()}</b> names${a.capped ? ` (the first ${v.max.toLocaleString()}; the lists you picked have more)` : ''} · ${(st.total || 0).toLocaleString()} look-ups blocked today` : 'Starting…';
+  const recOnly = (v.lists || []).every(l => l.on === (l.id === 'pgl'));
+  const status = !v.on ? 'Off: nothing is blocked' : paused ? `Paused until ${clockShort(v.paused_until)}` : a.err ? `<span class="err-text">${esc(a.err)}</span>` : a.t ? `Blocking <b>${(a.names || 0).toLocaleString()}</b> names ·${(st.total || 0).toLocaleString()} look-ups blocked today` : 'Starting…';
   const listRow = l => `<tr class="${l.on ? '' : 'dim'}"><td><label class="check"><input type="checkbox" data-abl="${esc(l.id)}" ${l.on ? 'checked' : ''}></label></td>
-    <td class="wrap"><b>${esc(l.name)}</b>${l.id === 'oisd_small' || l.id === 'pgl' ? ' <span class="tag ok">recommended</span>' : ''}${l.id === 'adguard' ? ' <span class="tag med">very large</span>' : ''}<div class="sub">${esc(l.desc)}</div>${l.err ? `<div class="sub err-text">${esc(l.err)}</div>` : ''}</td>
+    <td class="wrap"><b>${esc(l.name)}</b>${l.id === 'pgl' ? ' <span class="tag ok">recommended</span>' : ''}<div class="sub">${esc(l.desc)}</div>${l.err ? `<div class="sub err-text">${esc(l.err)}</div>` : ''}</td>
     <td><span class="tag">${l.kind === 'ads' ? 'ads' : 'trackers'}</span></td>
     <td class="r num">${l.n ? l.n.toLocaleString() : `<span class="muted">~${l.approx.toLocaleString()}</span>`}</td><td class="muted">${l.t ? ago(l.t) : l.on ? 'not yet' : '–'}</td></tr>`;
   const own = (kind, items, ph) => `<div class="panel sec" style="margin:0"><div class="sech">${kind === 'block' ? 'Always block' : 'Never block'}</div>
@@ -2853,10 +2903,12 @@ function renderAdblock() {
         <label class="check"><input type="checkbox" id="ab-on" ${v.on ? 'checked' : ''}></label></div>
       ${v.on ? `<div class="sfoot" style="justify-content:flex-start;gap:8px">${paused ? '<button class="btn primary" data-abp="0">Resume now</button>' : '<button class="btn" data-abp="10">Pause 10 minutes</button><button class="btn" data-abp="60">Pause 1 hour</button>'}
         <div class="grow"></div><button class="btn" id="ab-refresh">Update lists now</button></div>` : ''}
-      ${total > v.big ? `<p class="note err-text">The lists you picked have about ${total.toLocaleString()} names. Windows\' name lookups may get slower with this many; consider fewer lists.</p>` : ''}
+      ${total > v.big ? `<p class="note err-text"><b>Warning: the lists you picked have about ${total.toLocaleString()} names, and Kestryl writes them all.</b> After every restart and every change here, programs can have no internet for minutes while Windows reads them (about 40 seconds for 20,000 names and 3 minutes for 65,000 on a test PC; slower PCs take longer). With about 140,000 names Windows\' name lookups <b>hung after restart</b> and only Chrome had internet. If that happens, turn ad blocking off or click Use recommended.</p>` : ''}
+      ${v.on ? `<p class="note"><b>Lists update only when you click Update lists now.</b> Each time the hosts file changes, Windows reads all of it again, and programs can have no internet meanwhile: a few seconds with the recommended list, minutes with big lists (about 40 seconds at 20,000 names on a test PC, longer on slower PCs${(a.names || 0) ? `; ${a.names.toLocaleString()} names now` : ''}).
+        It happens <b>after every restart of the PC</b>, and right after you update the lists, turn blocking on or off, pick lists, add or remove a name (also Allow below), and pause or resume.</p>` : ''}
     </div>
     <div class="panel sec">
-      <div class="sech">Lists <small class="muted" style="font-weight:400">about ${total.toLocaleString()} names picked</small></div>
+      <div class="sech" style="display:flex;align-items:center;gap:8px">Lists <small class="muted" style="font-weight:400">about ${total.toLocaleString()} names picked</small>${recOnly ? '' : '<button class="btn sm" id="ab-rec" style="margin-left:auto" title="Only Peter Lowe\'s list: the fastest start-up">Use recommended</button>'}</div>
       <table class="grid"><thead><tr><th></th><th>List</th><th>Kind</th><th class="r">Names</th><th>Updated</th></tr></thead><tbody>${v.lists.map(listRow).join('')}</tbody></table>
     </div>
     <div class="panel sec">
@@ -2880,7 +2932,8 @@ function renderAdblock() {
     loadAdblock();
   };
   if ($('#ab-refresh')) $('#ab-refresh').onclick = e => act('adblock_refresh', {}, e.currentTarget).then(loadAdblock);
-  const addUrl = async () => { const u = $('#ab-url').value.trim(); if (u && (await act('adblock_custom', { url: u, on: true }, $('#ab-url-add')))) { $('#ab-url').value = ''; loadAdblock(); } };
+  if ($('#ab-rec')) $('#ab-rec').onclick = e => act('adblock_recommended', {}, e.currentTarget).then(loadAdblock);
+  const addUrl = async () => { const u = $('#ab-url').value.trim(); if (u && (await bigListOk()) && (await act('adblock_custom', { url: u, on: true }, $('#ab-url-add')))) { $('#ab-url').value = ''; loadAdblock(); } };
   $('#ab-url-add').onclick = addUrl;
   $('#ab-url').onkeydown = e => { if (e.key === 'Enter') addUrl(); };
   ['block', 'allow'].forEach(k => { const x = $('#abn-' + k); if (x) x.onkeydown = e => { if (e.key === 'Enter') { const b = $(`#adblock [data-abn-add="${k}"]`); if (b) b.click(); } }; });
@@ -2896,8 +2949,24 @@ $('#adblock').addEventListener('click', async e => {
   if (d.abnAllow) { await act('adblock_name', { kind: 'allow', name: d.abnAllow, add: true }, b); flash(`${d.abnAllow} is let through from now on.`); loadAdblock(); }
   if (d.abcDel) { await act('adblock_custom', { url: d.abcDel, remove: true }, b); loadAdblock(); }
 });
+// Asks before another list (or your own list) is turned on: there is no limit on names, and a
+// big hosts file can hang Windows' name lookups after a restart.
+function abPicked(v) {
+  return (v.lists || []).filter(l => l.on).reduce((x, l) => x + (l.n || l.approx), 0) + (v.custom || []).filter(c => c.on).reduce((x, c) => x + c.n, 0);
+}
+function bigListOk(id) {
+  const v = state.ab || {};
+  const l = (v.lists || []).find(x => x.id === id);
+  const after = abPicked(v) + (l ? l.n || l.approx : 0);
+  return ask(l ? `Turn on ${l.name}?` : 'Use your own list?',
+    (l ? `With it, the lists you picked have about ${after.toLocaleString()} names. ` : 'Your own list can be any size. ') +
+    'Windows reads the whole hosts file before it answers any name lookup: at every restart of the PC, and every time Kestryl changes the file. Meanwhile programs have no internet. With big lists this can take minutes, and can hang Windows on restart.\n\n' +
+    'How long it takes depends on the PC: a slower processor or disk takes longer. Kestryl does not limit the number of names. If the internet stops working after a restart, turn ad blocking off, or click Use recommended.',
+    'Turn on anyway');
+}
 $('#adblock').addEventListener('change', async e => {
   const c = e.target;
+  if (c.checked && (c.dataset.abl ? c.dataset.abl !== 'pgl' : !!c.dataset.abc) && !(await bigListOk(c.dataset.abl))) { c.checked = false; return; }
   if (c.dataset.abl) { await act('adblock_list', { id: c.dataset.abl, on: c.checked }); loadAdblock(); }
   if (c.dataset.abc) { await act('adblock_custom', { url: c.dataset.abc, on: c.checked }); loadAdblock(); }
 });
@@ -3152,7 +3221,7 @@ function switchTab(t) {
   $$('#tabs button[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
   $$('main > section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + t));
   if (t === 'alerts') loadAlerts(true);
-  if (t === 'blocked') { renderBlocked(); loadRules(); loadAnalytics(); }
+  if (t === 'blocked') { renderBlocked(); loadRules(); loadAnalytics(); loadSettings(); }
   if (t === 'places') { renderPlaces(); loadPlaces(); }
   if (t === 'decrypt') { state.dec.sig = ''; loadDecrypt(); }
   if (t === 'settings') {

@@ -447,6 +447,12 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .ai.unread .t { font-weight: 600; }
 .ai .w { margin-top: 1px; font-size: 12px; color: var(--tx3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ai .sim { color: var(--med); }
+.att .atb { display: flex; gap: 6px; flex-shrink: 0; }
+/* Handled (app blocked, allowed or trusted since): kept in the list, greyed out. */
+.ai.done .t, .ai.done .w, .ai.done .sv { opacity: .55; }
+.ai.done .t { font-weight: 400; }
+.ai .dn { margin-left: 6px; }
+.donebar { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 9px 12px; border-radius: 8px; background: var(--hover); font-size: 13px; }
 .adet { padding: 18px 22px 20px; align-self: start; max-height: 100%; overflow: auto; }
 .adh { display: flex; align-items: center; gap: 10px; }
 .adet h2 { margin: 10px 0 0; font: 600 22px/28px var(--fd); }

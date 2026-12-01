@@ -52,6 +52,8 @@ If a real Kestryl runs on the same PC, it will notice the test binary's network 
 
 The lists of files that stealers go for (browser password databases, wallet folders and extension IDs, Telegram data…) live in `ui/rules.json`, which Tauri embeds compressed. Microsoft Defender flags a program that carries such a list as plain text as `Trojan:Win32/Cryware`. **Keep those paths out of `.rs` files, tests included.** Tests read their sample paths from `rules.json`.
 
+Defender's machine-learning detection also reacts to what malware does to stay on a PC: a scheduled task that runs hidden or encoded PowerShell (`-EncodedCommand`) as SYSTEM made a 1.9.3 test build `Trojan:Win32/Bearfoos.A!ml`. Use Windows' own mechanisms instead (for a file in use: `MoveFileEx` with "delay until reboot"), and scan every release build before publishing: `& "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File src-tauri\target\release\Kestryl.exe -DisableRemediation`.
+
 ## Icons
 
 The source image is `docs/assets/app-icon.png` (1024 × 1024, transparent). To regenerate:

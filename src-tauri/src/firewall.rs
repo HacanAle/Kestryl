@@ -267,6 +267,18 @@ pub fn set_lockdown(on: bool) -> Result<String, String> {
 /// Sets Windows Firewall's default for outgoing connections back to Windows' own (allow).
 /// Kestryl's Cut off is a WFP filter now (`wfp::Plan::Cut`); up to 1.9.1 it set this default
 /// to Block, which outlived Kestryl and every restart. Restore undoes that one too.
+/// Windows Firewall's default for outgoing connections is Block on all three profiles in the
+/// PC's own settings, as Kestryl <= 1.9.1's Cut off left it ("-All"), and not set by Group Policy.
+pub fn outbound_block_left_by_old_cut_off() -> bool {
+    run_ps(
+        r#"$l = @(Get-NetFirewallProfile -PolicyStore PersistentStore | Where-Object { [string]$_.DefaultOutboundAction -eq 'Block' }).Count
+$g = @(Get-NetFirewallProfile -PolicyStore RSOP -ErrorAction SilentlyContinue | Where-Object { [string]$_.DefaultOutboundAction -eq 'Block' }).Count
+if ($l -eq 3 -and $g -eq 0) { 'yes' } else { 'no' }"#,
+    )
+    .map(|s| s.trim() == "yes")
+    .unwrap_or(false)
+}
+
 pub fn restore_outbound() -> Result<(), String> {
     run_ps("Set-NetFirewallProfile -All -DefaultOutboundAction NotConfigured").map(|_| ())
 }
