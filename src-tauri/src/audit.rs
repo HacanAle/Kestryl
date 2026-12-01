@@ -720,6 +720,15 @@ mod tests {
         assert!(fake.2.contains("leftover"));
         assert_eq!(startup_risk("OneDrive Standalone Update Task", r"C:\Users\a\AppData\Local\Microsoft\OneDrive\OneDriveStandaloneUpdater.exe", "x", "Valid").0, "ok");
         assert_eq!(startup_risk("Old app", r"C:\Users\a\AppData\Local\Old\old.exe", "x", "Missing").0, "med");
+        // A Windows tool that loads something from AppData or Temp at sign-in. Until 1.9.4 the
+        // "\appdata\" and "\temp\" words in rules.json were mistyped (a bell and a tab
+        // character), so these were "ok".
+        let r32 = r"C:\Windows\System32\rundll32.exe";
+        assert_eq!(startup_risk("upd", r32, r"rundll32.exe C:\Users\a\AppData\Roaming\upd.dll,Start", "Valid").0, "high");
+        assert_eq!(startup_risk("upd", r32, r"rundll32.exe C:\Users\a\AppData\Local\Temp\x.dll,Run", "Valid").0, "high");
+        // A normal app in AppData that starts itself (no script host): not flagged by this rule.
+        let discord = r"C:\Users\a\AppData\Local\Discord\Update.exe";
+        assert_ne!(startup_risk("Discord", discord, r#""C:\Users\a\AppData\Local\Discord\Update.exe" --processStart Discord.exe"#, "Valid").0, "high");
     }
 
     #[test]

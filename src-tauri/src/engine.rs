@@ -2818,6 +2818,7 @@ impl Engine {
     /// Today's blocked look-ups: total, top names, top programs.
     /// The --simulate demo's Ad blocking page: on, with the recommended lists and a day of
     /// made-up blocked lookups. Only the numbers: the demo never writes the hosts file.
+    #[cfg(demo)]
     pub fn simulate_adblock(&mut self, now: u64) {
         self.cfg.adblock.on = true;
         // Peter Lowe's list plus OISD Small: above the warning level, so the demo shows it.

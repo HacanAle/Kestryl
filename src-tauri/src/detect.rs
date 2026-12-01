@@ -59,13 +59,11 @@ pub fn classify(exe_lower: &str) -> Class {
 }
 
 pub fn script_kind(name: &str) -> Script {
+    // The Windows tools malware borrows are listed in ui/rules.json ("lolbins").
+    if rules().lolbins.iter().any(|l| l == name) {
+        return Script::Lolbin;
+    }
     match name {
-        "mshta.exe" | "rundll32.exe" | "regsvr32.exe" | "certutil.exe" | "bitsadmin.exe" | "wscript.exe"
-        | "cscript.exe" | "msbuild.exe" | "installutil.exe" | "regasm.exe" | "regsvcs.exe" | "wmic.exe"
-        | "cmstp.exe" | "odbcconf.exe" | "hh.exe" | "forfiles.exe" | "msxsl.exe" | "ieexec.exe"
-        | "finger.exe" | "ftp.exe" | "tftp.exe" | "esentutl.exe" | "desktopimgdownldr.exe" | "autoit3.exe" => {
-            Script::Lolbin
-        }
         "powershell.exe" | "pwsh.exe" | "powershell_ise.exe" | "cmd.exe" | "curl.exe" | "wget.exe" => Script::Shell,
         "python.exe" | "pythonw.exe" | "py.exe" | "node.exe" | "java.exe" | "javaw.exe" | "ruby.exe"
         | "perl.exe" | "php.exe" | "deno.exe" | "bun.exe" | "autohotkey.exe" | "autohotkey64.exe" => {
@@ -179,42 +177,23 @@ pub enum DestKind {
 }
 
 use DestKind::*;
-const DESTS: &[(&str, DestKind)] = &[
-    ("transfer.sh", Share), ("file.io", Share), ("filebin.net", Share), ("gofile.io", Share),
-    ("anonfiles.com", Share), ("catbox.moe", Share), ("0x0.st", Share), ("temp.sh", Share),
-    ("tmpfiles.org", Share), ("bashupload.com", Share), ("oshi.at", Share), ("mega.nz", Share),
-    ("mega.io", Share), ("mediafire.com", Share), ("sendspace.com", Share), ("wetransfer.com", Share),
-    ("we.tl", Share), ("ufile.io", Share), ("pixeldrain.com", Share), ("sendgb.com", Share),
-    ("filetransfer.io", Share), ("anonymfile.com", Share), ("krakenfiles.com", Share), ("upload.ee", Share),
-    ("easyupload.io", Share), ("dropmefiles.com", Share), ("swisstransfer.com", Share), ("qu.ax", Share),
-    ("uguu.se", Share), ("files.fm", Share), ("filemail.com", Share),
-    ("pastebin.com", Paste), ("paste.ee", Paste), ("hastebin.com", Paste), ("ghostbin.co", Paste),
-    ("rentry.co", Paste), ("paste.rs", Paste), ("dpaste.org", Paste), ("controlc.com", Paste),
-    ("justpaste.it", Paste), ("pastes.io", Paste), ("privatebin.net", Paste), ("termbin.com", Paste),
-    ("ix.io", Paste), ("sprunge.us", Paste),
-    ("api.telegram.org", Bot), ("discord.com", Bot), ("discordapp.com", Bot), ("hooks.slack.com", Bot),
-    ("webhook.site", Catcher), ("requestbin.com", Catcher), ("pipedream.net", Catcher), ("interact.sh", Catcher),
-    ("oast.fun", Catcher), ("oast.me", Catcher), ("oast.pro", Catcher), ("oast.live", Catcher),
-    ("oast.site", Catcher), ("oast.online", Catcher), ("oastify.com", Catcher), ("burpcollaborator.net", Catcher),
-    ("dnslog.cn", Catcher), ("ceye.io", Catcher), ("canarytokens.com", Catcher), ("beeceptor.com", Catcher),
-    ("mockbin.org", Catcher), ("hookbin.com", Catcher), ("requestcatcher.com", Catcher),
-    ("ngrok.io", Tunnel), ("ngrok-free.app", Tunnel), ("ngrok.app", Tunnel), ("ngrok-free.dev", Tunnel),
-    ("trycloudflare.com", Tunnel), ("serveo.net", Tunnel), ("loca.lt", Tunnel), ("localhost.run", Tunnel),
-    ("lhr.life", Tunnel), ("pinggy.link", Tunnel), ("bore.pub", Tunnel), ("playit.gg", Tunnel),
-    ("localtonet.com", Tunnel), ("portmap.io", Tunnel), ("duckdns.org", Tunnel), ("ddns.net", Tunnel),
-    ("hopto.org", Tunnel), ("zapto.org", Tunnel), ("sytes.net", Tunnel),
-    ("ipify.org", IpLookup), ("ipinfo.io", IpLookup), ("ip-api.com", IpLookup), ("icanhazip.com", IpLookup),
-    ("checkip.amazonaws.com", IpLookup), ("ifconfig.me", IpLookup), ("ifconfig.co", IpLookup),
-    ("myexternalip.com", IpLookup), ("wtfismyip.com", IpLookup), ("ipapi.co", IpLookup), ("geoplugin.net", IpLookup),
-    ("api.myip.com", IpLookup), ("ipwho.is", IpLookup), ("freegeoip.app", IpLookup), ("ident.me", IpLookup),
-    ("checkip.dyndns.org", IpLookup), ("ip.sb", IpLookup), ("ipecho.net", IpLookup), ("ipgeolocation.io", IpLookup),
-];
 
+/// What kind of site this is, from the "dests" lists in ui/rules.json (kept out of the exe as
+/// plain text: a program carrying a list of paste and bot sites reads as a stealer).
 pub fn dest_kind(domain: &str) -> Option<DestKind> {
     if domain.is_empty() {
         return None;
     }
-    DESTS.iter().find(|(d, _)| domain_is(domain, d)).map(|(_, k)| *k)
+    let kind = |k: &str| match k {
+        "share" => Some(Share),
+        "paste" => Some(Paste),
+        "bot" => Some(Bot),
+        "catcher" => Some(Catcher),
+        "tunnel" => Some(Tunnel),
+        "ip_lookup" => Some(IpLookup),
+        _ => None,
+    };
+    rules().dests.iter().find(|(_, list)| list.iter().any(|d| domain_is(domain, d))).and_then(|(k, _)| kind(k))
 }
 
 /// Ports malware is known for, with why. The table lives in ui/rules.json (see `Rules`).
@@ -725,6 +704,17 @@ pub struct Rules {
     /// What the clipboard guard calls each kind of address (clip.rs codes -> words).
     #[serde(default)]
     pub clip_labels: std::collections::HashMap<String, String>,
+    /// Sites data thieves send to, per kind (share, paste, bot, catcher, tunnel, ip_lookup).
+    #[serde(default)]
+    pub dests: std::collections::HashMap<String, Vec<String>>,
+    /// Windows tools malware borrows to fetch or run code (lower-case exe names).
+    #[serde(default)]
+    pub lolbins: Vec<String>,
+    /// Script hosts blocked by Lockdown: under System32 / SysWOW64, and in .NET Framework v4.
+    #[serde(default)]
+    pub lockdown_system: Vec<String>,
+    #[serde(default)]
+    pub lockdown_dotnet: Vec<String>,
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
@@ -1065,7 +1055,10 @@ mod tests {
     /// pieces here so this test does not put them in the test binary either.
     #[test]
     fn av_trigger_words_stay_out_of_the_exe() {
-        let words: Vec<String> = [("download", "string"), ("from", "base64"), ("invoke-", "expression"), ("SQBFAF", "gA"), ("-w hidden ", "-enc"), ("Bitcoin ", "address"), ("wallet ", "address"), ("X509", "Store('Root'")]
+        // Also the lists of Windows tools and thieves' sites (rules.json), ending processes by
+        // command line (native TerminateProcess instead) and PowerShell elevation (ShellExecute).
+        let words: Vec<String> = [("download", "string"), ("from", "base64"), ("invoke-", "expression"), ("SQBFAF", "gA"), ("-w hidden ", "-enc"), ("Bitcoin ", "address"), ("wallet ", "address"), ("X509", "Store('Root'"),
+            ("\"certutil", ".exe\""), ("\"bitsadmin", ".exe\""), ("\"cmstp", ".exe\""), ("(\"ngrok", ".io\""), ("task", "kill.exe"), ("-verb ", "runas")]
             .iter()
             .map(|(a, b)| format!("{a}{b}").to_lowercase())
             .collect();
@@ -1085,6 +1078,26 @@ mod tests {
         let r = rules();
         assert!(!r.script_flags.is_empty() && !r.script_hosts.is_empty() && !r.windows_words.is_empty() && !r.task_args_regex.is_empty());
         assert!(!r.demo_ps_cmd.is_empty() && r.clip_labels.len() >= 10);
+    }
+
+    /// JSON turns "\a", "\t" or "\b" into a control character, not a backslash, so a path or
+    /// regex copied from Rust silently stops matching ("\appdata\" became a bell character
+    /// until 1.9.4). Only the demo e-mail has line breaks on purpose.
+    #[test]
+    fn rules_json_strings_have_no_hidden_control_characters() {
+        fn walk(v: &serde_json::Value, path: &str, bad: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) if path != "demo_mail" && s.chars().any(|c| (c as u32) < 0x20) => bad.push(format!("{path}: {s:?}")),
+                serde_json::Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| walk(x, &format!("{path}[{i}]"), bad)),
+                serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| walk(x, &if path.is_empty() { k.clone() } else { format!("{path}.{k}") }, bad)),
+                _ => {}
+            }
+        }
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/rules.json")).unwrap();
+        let mut bad = Vec::new();
+        walk(&serde_json::from_str(&text).unwrap(), "", &mut bad);
+        assert!(bad.is_empty(), "control characters in rules.json (write \\\\ for a backslash): {bad:#?}");
+        assert!(rules().task_args_regex.contains(r"\biex\b"), "word boundaries, not backspace characters");
     }
 
     #[test]

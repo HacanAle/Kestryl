@@ -1175,15 +1175,10 @@ fn kill(st: State<AppState>, pid: u32) -> Res<String> {
     if pid <= 4 {
         return Err("That is part of Windows and can't be ended.".into());
     }
-    let mut cmd = std::process::Command::new(system_exe("taskkill.exe"));
-    cmd.args(["/PID", &pid.to_string(), "/F"]);
-    hide_window(&mut cmd);
-    let out = own_output(&mut cmd).map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(format!("Process {pid} ended."))
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { "Could not end the process.".into() } else { err })
+    match end_process(pid) {
+        Ok(()) => Ok(format!("Process {pid} ended.")),
+        Err(e) if e.trim().is_empty() => Err("Could not end the process.".into()),
+        Err(e) => Err(format!("Could not end the process: {}", e.trim())),
     }
 }
 
@@ -1201,7 +1196,7 @@ async fn autostart(st: State<'_, AppState>, on: Option<bool>) -> Res<Value> {
 #[tauri::command]
 async fn restart_admin(app: AppHandle, st: State<'_, AppState>) -> Res<()> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
-    bg(move || run_ps(&format!("Start-Process -FilePath {} -ArgumentList '--restarted' -Verb RunAs", ps_quote(&exe)))).await?;
+    bg(move || start_elevated(&exe, "--restarted")).await?;
     persist(&st.eng);
     app.exit(0);
     Ok(())
@@ -2573,7 +2568,11 @@ pub fn run() {
         return;
     }
     let hidden = has("--hidden");
-    let simulate = has("--simulate");
+    // The demo is not in the published exe (build.rs); there --simulate starts Kestryl normally.
+    let simulate = cfg!(demo) && has("--simulate");
+    if has("--simulate") && !simulate {
+        log("--simulate: the demo is not in this build (debug builds and --features demo have it)");
+    }
     if has("--restarted") {
         std::thread::sleep(Duration::from_millis(1500)); // let the old instance exit
     }
@@ -2781,6 +2780,9 @@ pub fn run() {
                 log(&format!("detection rules: {err}"));
                 lock(&eng).health.files_error = format!("Detection rules could not load: {err}");
             }
+            // The browser dashboard's page and logo, from the same compressed assets.
+            let asset = |n: &str| app.asset_resolver().get(n.into()).map(|a| a.bytes).unwrap_or_default();
+            web::set_assets(asset("dash.html"), asset("brand-mark.png"));
 
             let popups = lock(&eng).cfg.popups;
             let pause =

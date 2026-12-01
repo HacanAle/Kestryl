@@ -3,6 +3,7 @@
 
 use crate::detect;
 use crate::engine::{lock, Listener, ProcInfo, Proto, Shared, SigInfo};
+#[cfg(demo)]
 use crate::history::Day;
 use crate::util::*;
 use ferrisetw::parser::{Parser, Pointer};
@@ -699,6 +700,7 @@ ConvertTo-Json -InputObject @($o) -Compress"#
 
 /// The demo's Data use page: a year of made-up monthly totals for a few common programs, and
 /// a limit that is nearly reached.
+#[cfg(demo)]
 fn simulate_usage(eng: &Shared) {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let (today, _) = local_day_hour();
@@ -727,7 +729,13 @@ fn simulate_usage(eng: &Shared) {
     e.cfg.limits.push(crate::usage::Limit { key: String::new(), name: String::new(), bytes: 50 * 1024 * MB, block: false });
 }
 
+/// `--simulate` without the demo built in (the published exe): nothing to show.
+#[cfg(not(demo))]
+pub fn simulate(_eng: Shared) {}
+
 /// `--simulate`: fake programs doing bad things, to see alerts and pop-ups without real malware.
+/// Only in debug builds and `--features demo` (build.rs).
+#[cfg(demo)]
 pub fn simulate(eng: Shared) {
     std::thread::sleep(Duration::from_secs(2));
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());

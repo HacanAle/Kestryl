@@ -984,8 +984,13 @@ pub fn merge(key: &str, subnet: &str, gw: &str, devs: Vec<Device>, now: u64) -> 
     })
 }
 
+#[cfg(not(demo))]
+pub fn simulate(_now: u64) {}
+
 /// The --simulate demo's network: made-up devices (documentation addresses and hardware
 /// addresses, nothing from this PC's real network), one of them new since the first scan.
+/// Debug builds and --features demo only.
+#[cfg(demo)]
 pub fn simulate(now: u64) {
     const DAY: u64 = 24 * 3600_000;
     let dev = |mac: &str, ip: &str, names: &[&str], vendor: &str, model: &str, kind: &str, services: &[&str]| Device {

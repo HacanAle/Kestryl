@@ -32,6 +32,8 @@ src-tauri\target\debug\Kestryl.exe --hidden     # start in the tray (used by "St
 
 `--simulate` is the safest way to work on the UI. It adds fake programs (pids 90001–90008) that trigger about a dozen alerts, a fake clipboard swap, an away report, places and a decryption session. It never saves anything, doesn't need administrator rights, and can run next to a real Kestryl. It still reads the real PC for the Status checks and the socket table, so close other windows before you take screenshots of it.
 
+**The demo is only in debug builds.** A release build leaves it out (see `src-tauri/build.rs`), because its fake scenarios (a hidden updater, port 4444, uploads to a Telegram bot, DNS tunnelling) read like malware to antivirus heuristics. There, `--simulate` just starts Kestryl normally. For a release build with the demo, for example for screenshots, add `--features demo`: `npx tauri build -- --features demo`, or `cargo build --release --features demo`. Never publish that build.
+
 ## Tests
 
 ```powershell

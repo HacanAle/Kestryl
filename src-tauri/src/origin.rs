@@ -96,7 +96,13 @@ pub fn origin(path: &str) -> Value {
     json!({ "kind": kind, "created": created })
 }
 
-/// The --simulate demo: made-up download records for its fake programs.
+#[cfg(not(demo))]
+pub fn demo(_path: &str) -> Value {
+    json!({})
+}
+
+/// The --simulate demo: made-up download records for its fake programs (debug and --features demo).
+#[cfg(demo)]
 pub fn demo(path: &str) -> Value {
     let name = path.rsplit('\\').next().unwrap_or("").to_lowercase();
     let now = now_ms();

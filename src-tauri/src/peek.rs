@@ -524,6 +524,7 @@ pub fn analyze(target: IpAddr, port: Option<u16>, secs: u64, pkts: &[Pkt], demo:
 // ---------------------------------------------------------------- test data / demo
 
 /// An Ethernet + IPv4 + TCP frame (for tests and the --simulate demo).
+#[cfg(any(demo, test))]
 pub fn tcp_frame(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
     let mut f = vec![0u8; 12];
     f.extend_from_slice(&0x0800u16.to_be_bytes());
@@ -540,6 +541,7 @@ pub fn tcp_frame(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32, p
 }
 
 /// A minimal TLS 1.3 ClientHello with a server name and ALPN.
+#[cfg(any(demo, test))]
 pub fn client_hello_bytes(sni: &str) -> Vec<u8> {
     let mut ext = Vec::new();
     let n = sni.as_bytes();
@@ -562,6 +564,7 @@ pub fn client_hello_bytes(sni: &str) -> Vec<u8> {
     rec
 }
 
+#[cfg(any(demo, test))]
 fn server_hello_13() -> Vec<u8> {
     let mut hs = vec![3, 3];
     hs.extend_from_slice(&[9u8; 32]);
@@ -576,6 +579,7 @@ fn server_hello_13() -> Vec<u8> {
     rec
 }
 
+#[cfg(any(demo, test))]
 fn noise(n: usize, seed: u64) -> Vec<u8> {
     let mut x = seed | 1;
     (0..n)
@@ -588,7 +592,14 @@ fn noise(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// --simulate: a made-up capture that fits the demo program at this address.
+#[cfg(not(demo))]
+pub fn demo(_ip: &str, _port: Option<u16>) -> Value {
+    json!({})
+}
+
+/// --simulate: a made-up capture that fits the demo program at this address (debug and
+/// --features demo only).
+#[cfg(demo)]
 pub fn demo(ip: &str, port: Option<u16>) -> Value {
     let me = [192, 168, 1, 10];
     let addr: IpAddr = ip.parse().unwrap_or(IpAddr::from([203, 0, 113, 50]));

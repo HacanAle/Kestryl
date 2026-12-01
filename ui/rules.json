@@ -494,9 +494,21 @@
   "demo_intel": ["198.51.100.7,AsyncRAT control server (demo)", "Lumma Stealer (demo)"],
   "_note_av": "Word lists and demo text kept out of kestryl.exe as plain text: antivirus machine-learning and string signatures read them as malware (a PowerShell download cradle, a clipper's wallet labels).",
   "script_hosts": ["powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32", "cmd.exe", "cmd /c", "certutil", "bitsadmin"],
-  "script_flags": ["http://", "https://", "-enc", " -e ", "frombase64", "downloadstring", "downloadfile", "iex", "invoke-expression", "\u0007ppdata\\", "\temp\\", "hidden", "javascript:", "vbscript:"],
-  "task_args_regex": "(?i)-enc|-w(indowstyle)? +h|hidden|https?://|frombase64|downloadstring|\biex\b",
+  "script_flags": ["http://", "https://", "-enc", " -e ", "frombase64", "downloadstring", "downloadfile", "iex", "invoke-expression", "\\appdata\\", "\\temp\\", "hidden", "javascript:", "vbscript:"],
+  "task_args_regex": "(?i)-enc|-w(indowstyle)? +h|hidden|https?://|frombase64|downloadstring|\\biex\\b",
   "windows_words": ["microsoft", "windows", "security", "defender", "svchost", "lsass", "csrss", "winlogon", "runtimebroker", "explorer", "update", "health", "system32", "dllhost"],
   "demo_ps_cmd": "powershell.exe -nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIA...",
-  "clip_labels": {"eth": "Ethereum-type wallet address", "btc": "Bitcoin address", "ltc": "Litecoin address", "iban": "bank account number (IBAN)", "ton": "TON wallet address", "trx": "Tron (USDT) wallet address", "doge": "Dogecoin address", "xrp": "XRP address", "xmr": "Monero address", "sol": "Solana wallet address"}
+  "clip_labels": {"eth": "Ethereum-type wallet address", "btc": "Bitcoin address", "ltc": "Litecoin address", "iban": "bank account number (IBAN)", "ton": "TON wallet address", "trx": "Tron (USDT) wallet address", "doge": "Dogecoin address", "xrp": "XRP address", "xmr": "Monero address", "sol": "Solana wallet address"},
+  "_note_dests": "Where data thieves send what they take (file-sharing, paste and bot sites, request catchers, tunnels, IP lookups), and Windows tools malware borrows. Kept out of kestryl.exe as plain text: a program carrying these lists reads as a stealer or downloader to antivirus machine learning.",
+  "dests": {
+    "share": ["transfer.sh", "file.io", "filebin.net", "gofile.io", "anonfiles.com", "catbox.moe", "0x0.st", "temp.sh", "tmpfiles.org", "bashupload.com", "oshi.at", "mega.nz", "mega.io", "mediafire.com", "sendspace.com", "wetransfer.com", "we.tl", "ufile.io", "pixeldrain.com", "sendgb.com", "filetransfer.io", "anonymfile.com", "krakenfiles.com", "upload.ee", "easyupload.io", "dropmefiles.com", "swisstransfer.com", "qu.ax", "uguu.se", "files.fm", "filemail.com"],
+    "paste": ["pastebin.com", "paste.ee", "hastebin.com", "ghostbin.co", "rentry.co", "paste.rs", "dpaste.org", "controlc.com", "justpaste.it", "pastes.io", "privatebin.net", "termbin.com", "ix.io", "sprunge.us"],
+    "bot": ["api.telegram.org", "discord.com", "discordapp.com", "hooks.slack.com"],
+    "catcher": ["webhook.site", "requestbin.com", "pipedream.net", "interact.sh", "oast.fun", "oast.me", "oast.pro", "oast.live", "oast.site", "oast.online", "oastify.com", "burpcollaborator.net", "dnslog.cn", "ceye.io", "canarytokens.com", "beeceptor.com", "mockbin.org", "hookbin.com", "requestcatcher.com"],
+    "tunnel": ["ngrok.io", "ngrok-free.app", "ngrok.app", "ngrok-free.dev", "trycloudflare.com", "serveo.net", "loca.lt", "localhost.run", "lhr.life", "pinggy.link", "bore.pub", "playit.gg", "localtonet.com", "portmap.io", "duckdns.org", "ddns.net", "hopto.org", "zapto.org", "sytes.net"],
+    "ip_lookup": ["ipify.org", "ipinfo.io", "ip-api.com", "icanhazip.com", "checkip.amazonaws.com", "ifconfig.me", "ifconfig.co", "myexternalip.com", "wtfismyip.com", "ipapi.co", "geoplugin.net", "api.myip.com", "ipwho.is", "freegeoip.app", "ident.me", "checkip.dyndns.org", "ip.sb", "ipecho.net", "ipgeolocation.io"]
+  },
+  "lolbins": ["mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe", "wscript.exe", "cscript.exe", "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe", "wmic.exe", "cmstp.exe", "odbcconf.exe", "hh.exe", "forfiles.exe", "msxsl.exe", "ieexec.exe", "finger.exe", "ftp.exe", "tftp.exe", "esentutl.exe", "desktopimgdownldr.exe", "autoit3.exe"],
+  "lockdown_system": ["WindowsPowerShell\\v1.0\\powershell.exe", "WindowsPowerShell\\v1.0\\powershell_ise.exe", "wscript.exe", "cscript.exe", "mshta.exe", "certutil.exe", "bitsadmin.exe", "regsvr32.exe", "rundll32.exe", "hh.exe", "cmstp.exe", "wbem\\WMIC.exe"],
+  "lockdown_dotnet": ["MSBuild.exe", "InstallUtil.exe", "RegAsm.exe", "RegSvcs.exe"]
 }

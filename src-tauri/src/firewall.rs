@@ -213,30 +213,19 @@ ConvertTo-Json -InputObject ([pscustomobject]@{ rules = $o; profiles = $p }) -Co
                "hosts": script_hosts() }))
 }
 
-/// Script engines and Windows tools malware uses to fetch or send data.
+/// Script engines and Windows tools malware uses to fetch or send data. The names come from
+/// ui/rules.json ("lockdown_system", "lockdown_dotnet"), not plain text in the exe.
 pub fn script_hosts() -> Vec<String> {
     let root = windows_dir().display().to_string();
+    let r = crate::detect::rules();
     let mut v = Vec::new();
     for dir in ["System32", "SysWOW64"] {
-        for f in [
-            r"WindowsPowerShell\v1.0\powershell.exe",
-            r"WindowsPowerShell\v1.0\powershell_ise.exe",
-            "wscript.exe",
-            "cscript.exe",
-            "mshta.exe",
-            "certutil.exe",
-            "bitsadmin.exe",
-            "regsvr32.exe",
-            "rundll32.exe",
-            "hh.exe",
-            "cmstp.exe",
-            r"wbem\WMIC.exe",
-        ] {
+        for f in &r.lockdown_system {
             v.push(format!(r"{root}\{dir}\{f}"));
         }
     }
     for fw in [r"Microsoft.NET\Framework\v4.0.30319", r"Microsoft.NET\Framework64\v4.0.30319"] {
-        for f in ["MSBuild.exe", "InstallUtil.exe", "RegAsm.exe", "RegSvcs.exe"] {
+        for f in &r.lockdown_dotnet {
             v.push(format!(r"{root}\{fw}\{f}"));
         }
     }

@@ -569,10 +569,7 @@ pub fn run_ps_timeout(script: &str, secs: u64) -> Result<String, String> {
         Ok(Ok(out)) => ps_result(out),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => {
-            let mut k = std::process::Command::new(system_exe("taskkill.exe"));
-            k.args(["/PID", &id.to_string(), "/T", "/F"]);
-            hide_window(&mut k);
-            let _ = k.output();
+            let _ = end_process(id);
             Err(format!("PowerShell did not finish within {secs} s"))
         }
     }
@@ -625,6 +622,45 @@ pub fn exe_of_pid(pid: u32) -> String {
 #[cfg(not(windows))]
 pub fn exe_of_pid(_pid: u32) -> String {
     String::new()
+}
+
+/// Ends a process right away (what Task Manager's End task does), without starting a command.
+#[cfg(windows)]
+pub fn end_process(pid: u32) -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|e| e.message().to_string())?;
+        let r = TerminateProcess(h, 1).map_err(|e| e.message().to_string());
+        let _ = CloseHandle(h);
+        r
+    }
+}
+#[cfg(not(windows))]
+pub fn end_process(_pid: u32) -> Result<(), String> {
+    Err("Only on Windows.".into())
+}
+
+/// Starts a program as administrator (Windows asks first, UAC). Err when it did not start,
+/// for example when the prompt was cancelled.
+#[cfg(windows)]
+pub fn start_elevated(exe: &str, args: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, file, params) = (w("runas"), w(exe), w(args));
+    let h = unsafe { ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL) };
+    // ShellExecute returns a value above 32 when the program started.
+    if h.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+#[cfg(not(windows))]
+pub fn start_elevated(_exe: &str, _args: &str) -> Result<(), String> {
+    Err("Only on Windows.".into())
 }
 
 #[cfg(windows)]
@@ -699,6 +735,25 @@ mod tests {
         assert_eq!(scope(&"fe80::1".parse().unwrap()), Scope::Lan);
         assert_eq!(scope(&"2606:4700::1111".parse().unwrap()), Scope::Internet);
         assert_eq!(norm_ip("::ffff:1.2.3.4".parse().unwrap()), "1.2.3.4".parse::<IpAddr>().unwrap());
+    }
+
+    /// Ending a process natively (the Kill button, and a PowerShell that hangs).
+    #[cfg(windows)]
+    #[test]
+    fn end_process_ends_it() {
+        // cmd.exe waits for a key that never comes (stdin is a pipe kept open).
+        let mut c = std::process::Command::new(system_exe("cmd.exe"))
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(c.try_wait().unwrap().is_none(), "still running");
+        end_process(c.id()).unwrap();
+        let st = c.wait().unwrap();
+        assert_eq!(st.code(), Some(1), "ended with the exit code end_process gives");
+        assert!(end_process(4_000_000).is_err(), "no such process");
     }
 
     #[test]

@@ -113,7 +113,13 @@ pub fn summarize_rdap(v: &Value) -> Value {
     })
 }
 
-/// --simulate: made-up details, so the demo never contacts the internet.
+#[cfg(not(demo))]
+pub fn demo(_raw: &str) -> Result<Value, String> {
+    Err("The demo is not in this build.".into())
+}
+
+/// --simulate: made-up details, so the demo never contacts the internet (debug and --features demo).
+#[cfg(demo)]
 pub fn demo(raw: &str) -> Result<Value, String> {
     let ip: IpAddr = raw.trim().parse().map_err(|_| format!("\"{}\" is not an IP address.", raw.trim()))?;
     let ip = norm_ip(ip);

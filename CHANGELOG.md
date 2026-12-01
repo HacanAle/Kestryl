@@ -2,6 +2,14 @@
 
 All notable changes to Kestryl are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Changed
+- **Less for antivirus to misread in kestryl.exe.** Some scanners flagged 1.9.3 (generic and machine-learning detections). The published exe no longer contains the `--simulate` demo with its made-up malware (debug builds and `--features demo` still have it). The list of sites data thieves use and of Windows tools malware borrows moved into the compressed detection data. Ending a process and "Restart as administrator" now use Windows' own functions instead of `taskkill` and a PowerShell command. The browser dashboard's page is no longer stored a second time as plain text. The exe is about 230 KB smaller. On VirusTotal this did not change the remaining generic detections, which are being reported as false positives.
+
+### Fixed
+- **The startup check sees scripts loaded from AppData and Temp again.** Three detection patterns had been mistyped since 1.7.9 (in JSON, `\a`, `\t` and `\b` are a bell, a tab and a backspace, not a backslash), so they never matched: a Windows tool such as rundll32 loading a file from `\AppData\` or `\Temp\` at sign-in was rated "ok" instead of high risk, and a scheduled task running `iex` was not flagged. A test now catches such characters in the detection data.
+
 ## [1.9.3] - 2026-12-01
 
 Ad blocking that can no longer take the internet down, and alerts that show what you already did.

@@ -41,6 +41,8 @@ windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_UI_Shell"
 [features]
 # Test builds only: keeps WEBVIEW2_* settings when running as administrator (remote control for tests).
 qa = []
+# The --simulate demo in a release build (debug builds always have it; see build.rs).
+demo = []
 
 [profile.release]
 opt-level = 2

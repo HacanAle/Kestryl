@@ -154,7 +154,13 @@ pub fn run(path: &str, skip_defender: Option<&str>) -> Scan {
     s
 }
 
-/// The --simulate demo: made-up results, nothing is read or scanned.
+#[cfg(not(demo))]
+pub fn demo(_path: &str) -> Scan {
+    Scan::default()
+}
+
+/// The --simulate demo: made-up results, nothing is read or scanned (debug and --features demo).
+#[cfg(demo)]
 pub fn demo(path: &str) -> Scan {
     let bad = path.to_lowercase().contains("invoice_viewer");
     Scan {

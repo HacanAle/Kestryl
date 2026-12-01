@@ -19,9 +19,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const PAGE: &str = include_str!("../../ui/dash.html");
-const LOGO: &[u8] = include_bytes!("../../ui/brand-mark.png");
+/// The page and logo, from the app's own UI assets (compressed into kestryl.exe by Tauri), set
+/// at start by `set_assets`. A second, plain-text copy of the page in the exe only made it
+/// bigger and gave antivirus more text to misread.
+static PAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+static LOGO: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 pub const DEFAULT_PORT: u16 = 8787;
+
+pub fn set_assets(page: Vec<u8>, logo: Vec<u8>) {
+    let _ = PAGE.set(page);
+    let _ = LOGO.set(logo);
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -216,8 +224,11 @@ fn handle(mut s: TcpStream, token: &str, eng: &Shared) -> std::io::Result<()> {
         return reply(&mut s, "303 See Other", "text/plain", &cookie, b"", head_only);
     }
     match r.path.as_str() {
-        "/" | "/index.html" => reply(&mut s, "200 OK", "text/html; charset=utf-8", "", PAGE.as_bytes(), head_only),
-        "/logo.png" => reply(&mut s, "200 OK", "image/png", "", LOGO, head_only),
+        "/" | "/index.html" => match PAGE.get() {
+            Some(p) => reply(&mut s, "200 OK", "text/html; charset=utf-8", "", p, head_only),
+            None => reply(&mut s, "503 Service Unavailable", "text/plain", "", b"The dashboard page did not load. Restart Kestryl.", head_only),
+        },
+        "/logo.png" => reply(&mut s, "200 OK", "image/png", "", LOGO.get().map(|l| l.as_slice()).unwrap_or_default(), head_only),
         "/api" => {
             let body = serde_json::to_vec(&data(eng)).unwrap_or_default();
             reply(&mut s, "200 OK", "application/json", "", &body, head_only)

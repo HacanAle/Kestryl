@@ -341,7 +341,8 @@ pub fn refresh(key: &str, force: bool, errs: &mut HashMap<&'static str, String>)
     tried
 }
 
-/// The --simulate demo: made-up entries matching the demo's fake malware.
+/// The --simulate demo: made-up entries matching the demo's fake malware (debug and --features demo).
+#[cfg(demo)]
 pub fn demo() -> Intel {
     let mut i = Intel { demo: true, ..Default::default() };
     // The made-up family names come from ui/rules.json (no malware names as plain text in the exe).

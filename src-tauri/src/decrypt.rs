@@ -1286,6 +1286,11 @@ pub fn cleanup_after_crash(eng: &Shared) {
     }
 }
 
+#[cfg(not(demo))]
+fn demo_entries(_name: &str) {}
+
+/// The --simulate demo's made-up decrypted requests (debug builds and --features demo only).
+#[cfg(demo)]
 fn demo_entries(name: &str) {
     clear_log();
     let now = now_ms();
