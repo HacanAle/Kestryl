@@ -93,6 +93,14 @@ fn iban_ok(s: &str) -> bool {
     r == 1
 }
 
+/// The form two copies of the same detail share: an IBAN with or without its spaces, and an
+/// address whose letters' case does not matter (0x… and bc1…) are one and the same, not a swap.
+fn same_form(s: &str, kind: &str) -> String {
+    let t: String = s.trim().chars().filter(|c| !c.is_whitespace()).collect();
+    let no_case = kind == "eth" || kind == "iban" || t.to_ascii_lowercase().starts_with("bc1") || t.to_ascii_lowercase().starts_with("ltc1");
+    if no_case { t.to_ascii_lowercase() } else { t }
+}
+
 /// "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh" -> "bc1qxy…0wlh".
 pub fn mask(s: &str) -> String {
     let t: String = s.trim().chars().filter(|c| !c.is_whitespace()).collect();
@@ -207,7 +215,7 @@ mod win {
             let fg = pid_of(GetForegroundWindow());
             if let (Some(eng), Some((text, owner))) = (ENG.get(), read()) {
                 if let Some(k) = kind(&text) {
-                    let s = Seen { t: now_ms(), kind: k, hash: fnv(text.trim()), masked: mask(&text), owner, owner_exe: exe_of_pid(owner), fg };
+                    let s = Seen { t: now_ms(), kind: k, hash: fnv(&same_form(&text, k)), masked: mask(&text), owner, owner_exe: exe_of_pid(owner), fg };
                     lock(eng).on_clipboard(s);
                 }
             }
@@ -246,6 +254,13 @@ pub fn listen(_eng: Shared) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_detail_written_another_way_is_no_swap() {
+        assert_eq!(same_form("DE89 3704 0044 0532 0130 00", "iban"), same_form("DE89370400440532013000", "iban"));
+        assert_eq!(same_form("BC1QXY2KGDYGJRSQTZQ2N0YRF2493P83KKFJHX0WLH", "btc"), same_form("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", "btc"));
+        assert_ne!(same_form("1BoatSLRHtKNngkdXEeobR76b53LETtpyT", "btc"), same_form("1boatslrhtknngkdxeeobr76b53lettpyt", "btc"), "base58 case matters");
+    }
 
     #[test]
     fn payment_details() {

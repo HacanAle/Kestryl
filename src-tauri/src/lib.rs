@@ -30,7 +30,7 @@ mod incident_tests;
 use engine::{lock, Adapter, Alert, Engine, Shared, SigInfo};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -458,6 +458,7 @@ async fn update_install(app: AppHandle, st: State<'_, AppState>) -> Res<String> 
     .await;
     if r.is_err() {
         set(false);
+        CLOSING.store(false, Ordering::SeqCst); // still here: monitoring is kept alive again
     }
     r
 }
@@ -576,6 +577,7 @@ async fn block_servers(eng: Shared, on: bool) -> Res<String> {
                 ips.dedup();
                 let id = firewall::rule_id("tracker", domain);
                 if !ips.is_empty() {
+                    let _one = firewall::changing();
                     firewall::block_ips("tracker", domain, &ips)?;
                 }
                 made.push(config::DomainBlock { domain: domain.to_string(), id, ips, tracker: true });
@@ -592,9 +594,12 @@ async fn block_servers(eng: Shared, on: bool) -> Res<String> {
         Ok(format!("{n} analytics services are blocked for every program. New addresses are added as they show up."))
     } else {
         let ids: Vec<String> = lock(&eng).cfg.domain_blocks.iter().filter(|b| b.tracker).map(|b| b.id.clone()).collect();
+        let e2 = eng.clone();
         bg(move || {
+            let _one = firewall::changing();
             for id in ids {
-                let _ = firewall::remove(&id);
+                firewall::remove(&id)?;
+                lock(&e2).rule_removed(&id);
             }
             Ok(())
         })
@@ -701,9 +706,13 @@ async fn decrypt_start(st: State<'_, AppState>, exe: String, name: String, minut
     Ok(json!(info))
 }
 
+/// Kestryl is closing: monitoring that stops now was stopped by Kestryl itself.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
 /// Stops monitoring cleanly and saves everything: on quit, and before an update installs (the
 /// updater ends the process itself, so the normal exit event never comes).
 fn shutdown(eng: &Shared) {
+    CLOSING.store(true, Ordering::SeqCst);
     end_session(eng, "Kestryl was closed");
     collect::stop_etw();
     collect::stop_files();
@@ -948,13 +957,25 @@ fn set_home(st: State<AppState>, country: String) -> Res<String> {
 }
 
 #[tauri::command]
-fn save_settings(st: State<AppState>, upload_mb: u64, popups: bool, popup_min: u8) -> Res<String> {
-    let mut e = lock(&st.eng);
-    e.cfg.upload_mb = upload_mb.clamp(1, 10_000);
-    e.cfg.popups = popups;
-    e.cfg.popup_min = popup_min.clamp(1, 3);
-    e.dirty_cfg = true;
+fn save_settings(app: AppHandle, st: State<AppState>, upload_mb: u64, popups: bool, popup_min: u8) -> Res<String> {
+    {
+        let mut e = lock(&st.eng);
+        e.cfg.upload_mb = upload_mb.clamp(1, 10_000);
+        e.cfg.popups = popups;
+        e.cfg.popup_min = popup_min.clamp(1, 3);
+        e.dirty_cfg = true;
+    }
+    if let Some(item) = app.try_state::<PauseItem>() {
+        let _ = item.0.set_text(pause_text(popups));
+    }
     Ok("Saved.".into())
+}
+
+/// The tray menu's pop-up switch; its text follows the setting, wherever that is changed.
+struct PauseItem(MenuItem<tauri::Wry>);
+
+fn pause_text(popups: bool) -> &'static str {
+    if popups { "Pause pop-ups" } else { "Resume pop-ups" }
 }
 
 // ------------------------------------------------------------------ actions
@@ -968,12 +989,17 @@ async fn do_block_app(eng: Shared, exe: String, pid: Option<u32>) -> Res<String>
         return Err("That is a simulated program from --simulate; there is nothing real to block.".into());
     }
     need_admin(&eng)?;
-    let exe2 = exe.clone();
-    let mut msg = bg(move || firewall::block_app(&exe2)).await?;
+    let (exe2, e2) = (exe.clone(), eng.clone());
+    let mut msg = bg(move || {
+        let _one = firewall::changing();
+        let msg = firewall::block_app(&exe2)?;
+        lock(&e2).blocked_apps.insert(exe2.to_lowercase(), firewall::rule_id("app", &exe2));
+        Ok(msg)
+    })
+    .await?;
     // Every running copy of the program, not only the one the button was on.
     let pids = {
-        let mut e = lock(&eng);
-        e.blocked_apps.insert(exe.to_lowercase(), firewall::rule_id("app", &exe));
+        let e = lock(&eng);
         let mut p = e.pids_of(&exe);
         p.extend(pid);
         p.sort();
@@ -988,7 +1014,8 @@ async fn do_block_app(eng: Shared, exe: String, pid: Option<u32>) -> Res<String>
 }
 
 /// After a block was made: its time limit (`minutes`) and profile, if chosen. A rule put in a
-/// profile that is off is switched off at once.
+/// profile that is off is switched off at once; one made outside a profile is on, whatever
+/// profile an earlier block of the same thing was in.
 async fn after_block(eng: &Shared, id: &str, minutes: Option<u64>, profile: Option<String>) -> String {
     let mut note = String::new();
     let off = {
@@ -1000,21 +1027,26 @@ async fn after_block(eng: &Shared, id: &str, minutes: Option<u64>, profile: Opti
             e.cfg.expiry.remove(id);
         }
         let mut off = false;
+        for p in e.cfg.profiles.iter_mut() {
+            p.rules.retain(|r| r != id);
+        }
         if let Some(p) = profile.filter(|p| !p.is_empty()) {
             if let Some(pr) = e.cfg.profiles.iter_mut().find(|x| x.name == p) {
-                if !pr.rules.iter().any(|r| r == id) {
-                    pr.rules.push(id.to_string());
-                }
+                pr.rules.push(id.to_string());
                 off = e.cfg.profile != p;
                 note += &format!(" It belongs to the profile \"{p}\"{}.", if off { ", which is off, so it waits until you switch that profile on" } else { "" });
             }
         }
+        e.rule_paused(id, false);
         e.dirty_cfg = true;
         off
     };
     if off {
         let ids = vec![id.to_string()];
-        let _ = bg(move || firewall::set_enabled(&ids, false)).await;
+        match bg(move || firewall::set_enabled(&ids, false)).await {
+            Ok(()) => lock(eng).rule_paused(id, true),
+            Err(err) => note += &format!(" Windows Firewall could not pause it, so it is on now ({err})."),
+        }
     }
     save_cfg_now(eng);
     note
@@ -1048,12 +1080,19 @@ async fn block_ip(st: State<'_, AppState>, ip: String, minutes: Option<u64>, pro
         return Err(format!("\"{ip}\" is not an IP address."));
     }
     need_admin(&st.eng)?;
-    let ip2 = ip.clone();
-    let id = bg(move || firewall::block_ips("ip", &ip2, &[ip2.clone()])).await?;
+    let (ip2, e2) = (ip.clone(), st.eng.clone());
+    let id = bg(move || {
+        let _one = firewall::changing();
+        let id = firewall::block_ips("ip", &ip2, &[ip2.clone()])?;
+        let mut e = lock(&e2);
+        e.blocked_nets.retain(|(v, _)| *v != id);
+        if let Some(n) = parse_net(&ip2) {
+            e.blocked_nets.push((id.clone(), n));
+        }
+        Ok(id)
+    })
+    .await?;
     let note = after_block(&st.eng, &id, minutes, profile).await;
-    if let Some(n) = parse_net(&ip) {
-        lock(&st.eng).blocked_nets.push((id, n));
-    }
     let n = match ip.parse() {
         Ok(addr) => bg(move || Ok(firewall::drop_tcp(None, Some(addr)))).await?,
         Err(_) => 0,
@@ -1073,14 +1112,20 @@ async fn block_domain(st: State<'_, AppState>, domain: String, minutes: Option<u
         let known: Vec<String> = e.dns.iter().filter(|(_, n)| domain_is(n, &domain)).map(|(ip, _)| ip.to_string()).collect();
         (known, e.shared_with_others(&domain))
     };
-    let d2 = domain.clone();
-    let (id, ips) = bg(move || firewall::block_domain(&d2, known, &shared)).await?;
-    {
-        let mut e = lock(&st.eng);
-        e.cfg.domain_blocks.retain(|b| b.domain != domain);
-        e.cfg.domain_blocks.push(config::DomainBlock { domain: domain.clone(), id: id.clone(), ips: ips.clone(), tracker: false });
+    let (d2, e2) = (domain.clone(), st.eng.clone());
+    let (id, ips) = bg(move || {
+        let ips = firewall::domain_ips(&d2, known, &shared)?;
+        let _one = firewall::changing();
+        let id = firewall::block_ips("domain", &d2, &ips)?;
+        let mut e = lock(&e2);
+        // Only the block made here before: "Block analytics" can have one for the same name,
+        // with a rule of its own.
+        e.cfg.domain_blocks.retain(|b| b.id != id);
+        e.cfg.domain_blocks.push(config::DomainBlock { domain: d2, id: id.clone(), ips: ips.clone(), tracker: false });
         e.dirty_cfg = true;
-    }
+        Ok((id, ips))
+    })
+    .await?;
     let note = after_block(&st.eng, &id, minutes, profile).await;
     let addrs: Vec<std::net::IpAddr> = ips.iter().filter_map(|i| i.parse().ok()).collect();
     let n = bg(move || Ok(addrs.into_iter().map(|a| firewall::drop_tcp(None, Some(a))).sum::<usize>())).await?;
@@ -1095,13 +1140,17 @@ async fn block_domain(st: State<'_, AppState>, domain: String, minutes: Option<u
 #[tauri::command]
 async fn unblock(st: State<'_, AppState>, id: String) -> Res<String> {
     need_admin(&st.eng)?;
-    let id2 = id.clone();
-    bg(move || firewall::remove(&id2)).await?;
-    let mut e = lock(&st.eng);
-    e.rule_removed(&id);
-    e.blocked_apps.retain(|_, v| *v != id);
-    e.blocked_nets.retain(|(v, _)| *v != id);
-    e.wfp_dirty = e.cfg.ask.on; // a program blocked from an ask prompt may be allowed now
+    let e2 = st.eng.clone();
+    bg(move || {
+        let _one = firewall::changing();
+        firewall::remove(&id)?;
+        let mut e = lock(&e2);
+        e.rule_removed(&id);
+        e.wfp_dirty |= e.cfg.ask.on; // a program blocked from an ask prompt may be allowed now
+        Ok(())
+    })
+    .await?;
+    save_cfg_now(&st.eng);
     Ok("Rule removed.".into())
 }
 
@@ -1196,7 +1245,9 @@ async fn autostart(st: State<'_, AppState>, on: Option<bool>) -> Res<Value> {
 #[tauri::command]
 async fn restart_admin(app: AppHandle, st: State<'_, AppState>) -> Res<()> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
-    bg(move || start_elevated(&exe, "--restarted")).await?;
+    // Our process id goes along, so the new copy waits until this one is really gone.
+    let me = std::process::id();
+    bg(move || start_elevated(&exe, &format!("--restarted {me}"))).await?;
     persist(&st.eng);
     app.exit(0);
     Ok(())
@@ -1352,6 +1403,9 @@ fn adblock_loop(eng: Shared) {
     // A write that failed (the file held by another program) is tried again: 5 s, 10 s, ... 1 min.
     let mut retry_at = 0u64;
     let mut retry_gap = 5_000u64;
+    // The write that failed was a change you made: its retries are written at once too, not
+    // held back like automatic ones (a one-name change is under 1 %, and one a day).
+    let mut yours_pending = false;
     loop {
         let now = now_ms();
         let (cfg, elevated, sim) = {
@@ -1365,9 +1419,11 @@ fn adblock_loop(eng: Shared) {
         };
         let force = adblock::REFRESH_NOW.swap(false, Ordering::Relaxed);
         let asked = adblock::APPLY_NOW.swap(false, Ordering::Relaxed);
-        let mut apply = asked || first || (retry_at != 0 && now >= retry_at);
+        let retrying = retry_at != 0 && now >= retry_at;
+        let mut apply = asked || first || retrying;
+        let yours = asked || force || (retrying && yours_pending);
         // Windows' name cache is emptied only for changes you make (so they apply at once).
-        let flush = asked || force;
+        let flush = yours;
         if !sim && cfg.on && (force || now >= last_refresh + 3600 * 1000) {
             last_refresh = now;
             let (errs, changed) = adblock::refresh(&cfg, force);
@@ -1394,7 +1450,7 @@ fn adblock_loop(eng: Shared) {
             // Automatic applies (start, list downloads, retries) wait for a real change, at most
             // one write a day (adblock::due); what you change is written at once.
             let current = std::fs::read(adblock::hosts_path()).unwrap_or_default();
-            let wait = if asked || force { Ok(()) } else { adblock::due(&current, &names, cfg.written, now) };
+            let wait = if yours { Ok(()) } else { adblock::due(&current, &names, cfg.written, now) };
             let mut kept: Option<HashSet<String>> = None;
             // Without administrator rights nothing is written; an existing section stays as it is.
             let res = if let Err(why) = wait {
@@ -1419,6 +1475,7 @@ fn adblock_loop(eng: Shared) {
             };
             let res = match res {
                 Err(e) if elevated => {
+                    yours_pending |= yours;
                     retry_at = now + retry_gap;
                     retry_gap = (retry_gap * 2).min(60_000);
                     log(&format!("adblock: {e}; trying again in {} s", (retry_at - now) / 1000));
@@ -1427,6 +1484,7 @@ fn adblock_loop(eng: Shared) {
                 r => {
                     retry_at = 0;
                     retry_gap = 5_000;
+                    yours_pending = false;
                     r
                 }
             };
@@ -1467,6 +1525,9 @@ fn adblock_loop(eng: Shared) {
 
 #[tauri::command]
 fn ask_state(st: State<AppState>) -> Value {
+    // Before the engine is locked: while filters are being set this waits for them, and
+    // everything else in Kestryl would wait with it.
+    let plan = format!("{:?}", wfp::current()).split([' ', '{']).next().unwrap_or("").to_string();
     let e = lock(&st.eng);
     let allowed: Vec<Value> = e
         .cfg
@@ -1475,7 +1536,7 @@ fn ask_state(st: State<AppState>) -> Value {
         .iter()
         .map(|k| json!({ "exe": k, "name": k.rsplit('\\').next().unwrap_or(k), "exists": std::path::Path::new(k).exists(), "windows": k.starts_with(&windows_dir().display().to_string().to_lowercase()) }))
         .collect();
-    json!({ "on": e.cfg.ask.on, "allowed": allowed, "pending": e.ask_pending, "elevated": e.elevated, "plan": format!("{:?}", wfp::current()).split([' ', '{']).next().unwrap_or("") })
+    json!({ "on": e.cfg.ask.on, "allowed": allowed, "pending": e.ask_pending, "elevated": e.elevated, "plan": plan })
 }
 
 #[tauri::command]
@@ -1497,8 +1558,15 @@ fn ask_set(st: State<AppState>, on: bool) -> Res<String> {
 
 #[tauri::command]
 fn ask_answer(st: State<AppState>, exe: String, allow: bool) -> Res<String> {
-    let msg = lock(&st.eng).ask_answer(&exe, allow);
-    save_cfg_now(&st.eng);
+    answer_ask(&st.eng, &exe, allow)
+}
+
+fn answer_ask(eng: &Shared, exe: &str, allow: bool) -> Res<String> {
+    if !allow {
+        need_admin(eng)?; // it is blocked with a Windows Firewall rule
+    }
+    let msg = lock(eng).ask_answer(exe, allow);
+    save_cfg_now(eng);
     Ok(msg)
 }
 
@@ -1554,12 +1622,21 @@ async fn only_start(st: State<'_, AppState>, exe: String, minutes: u64, folder: 
 
 #[tauri::command]
 async fn only_stop(st: State<'_, AppState>) -> Res<String> {
-    let (seq, plan) = {
+    let (seq, plan, before) = {
         let mut e = lock(&st.eng);
-        e.only = None;
-        e.wfp_request()
+        let before = e.only.take();
+        let (seq, plan) = e.wfp_request();
+        (seq, plan, before)
     };
-    bg(move || wfp::set_seq(seq, &plan, held_tx())).await?;
+    if let Err(err) = bg(move || wfp::set_seq(seq, &plan, held_tx())).await {
+        // The filters are still in force (all or nothing): the red bar must keep saying so.
+        let mut e = lock(&st.eng);
+        if e.only.is_none() {
+            e.only = before;
+        }
+        e.wfp_dirty = true;
+        return Err(err);
+    }
     log("only one program online: ended");
     Ok("Every program can go online again. Apps whose connections were cut retry on their own and may need a moment; reload a web page to reconnect it right away.".into())
 }
@@ -1596,6 +1673,10 @@ fn profile_add(st: State<AppState>, name: String) -> Res<String> {
 
 #[tauri::command]
 async fn profile_remove(st: State<'_, AppState>, name: String) -> Res<String> {
+    // Its blocks are switched on again, which only an administrator can do.
+    if lock(&st.eng).cfg.profiles.iter().any(|p| p.name == name && !p.rules.is_empty()) {
+        need_admin(&st.eng)?;
+    }
     let ids = {
         let mut e = lock(&st.eng);
         let ids: Vec<String> = e.cfg.profiles.iter().find(|p| p.name == name).map(|p| p.rules.clone()).unwrap_or_default();
@@ -1607,8 +1688,14 @@ async fn profile_remove(st: State<'_, AppState>, name: String) -> Res<String> {
         ids
     };
     // Its blocks stay, and apply all the time again.
-    if !ids.is_empty() && lock(&st.eng).elevated {
-        bg(move || firewall::set_enabled(&ids, true)).await?;
+    if !ids.is_empty() {
+        let e2 = st.eng.clone();
+        bg(move || {
+            firewall::set_enabled(&ids, true)?;
+            refresh_blocks(&e2);
+            Ok(())
+        })
+        .await?;
     }
     Ok(format!("Profile {name} removed; its blocks now apply all the time."))
 }
@@ -1627,9 +1714,12 @@ async fn profile_set(st: State<'_, AppState>, name: String) -> Res<String> {
         e.profile_rules()
     };
     let (n_on, n_off) = (on.len(), off.len());
+    let e2 = st.eng.clone();
     bg(move || {
         firewall::set_enabled(&off, false)?;
-        firewall::set_enabled(&on, true)
+        firewall::set_enabled(&on, true)?;
+        refresh_blocks(&e2); // which blocks are in force now (Data use, ask before connecting)
+        Ok(())
     })
     .await?;
     save_cfg_now(&st.eng);
@@ -1657,7 +1747,13 @@ async fn profile_assign(st: State<'_, AppState>, id: String, profile: String) ->
     };
     save_cfg_now(&st.eng);
     let ids = vec![id];
-    bg(move || firewall::set_enabled(&ids, on)).await?;
+    let e2 = st.eng.clone();
+    bg(move || {
+        firewall::set_enabled(&ids, on)?;
+        refresh_blocks(&e2);
+        Ok(())
+    })
+    .await?;
     Ok(String::new())
 }
 
@@ -1687,7 +1783,7 @@ fn rule_expiry(st: State<AppState>, id: String, minutes: Option<u64>) -> Res<Str
 #[tauri::command]
 fn usage_view(st: State<AppState>, start: Option<String>) -> Value {
     let e = lock(&st.eng);
-    let mut v = e.usage.view(start.as_deref(), &e.cfg.limits, &e.blocked_apps);
+    let mut v = e.usage.view(&local_day_hour().0, start.as_deref(), &e.cfg.limits, &e.blocked_apps);
     v["day"] = json!(e.cfg.usage_day);
     v["now"] = json!(now_ms());
     v
@@ -1696,16 +1792,9 @@ fn usage_view(st: State<AppState>, start: Option<String>) -> Value {
 /// Sets (bytes > 0) or removes a limit; key "" = all programs together.
 #[tauri::command]
 fn usage_limit(st: State<AppState>, key: String, name: String, bytes: u64, block: bool) -> Res<String> {
-    let mut e = lock(&st.eng);
-    e.cfg.limits.retain(|l| l.key != key);
-    if bytes > 0 {
-        if bytes < MB {
-            return Err("A limit needs to be at least 1 MB.".into());
-        }
-        e.cfg.limits.push(usage::Limit { key: key.clone(), name, bytes, block: block && !key.is_empty() });
-    }
-    e.dirty_cfg = true;
-    Ok(if bytes > 0 { "Limit saved.".into() } else { "Limit removed.".into() })
+    let msg = lock(&st.eng).set_limit(&key, &name, bytes, block, now_ms())?;
+    save_cfg_now(&st.eng);
+    Ok(msg)
 }
 
 /// The day of the month the data plan renews; the current period is counted again from history.
@@ -1965,8 +2054,8 @@ async fn toast_action(app: AppHandle, st: State<'_, AppState>, id: u64, action: 
         a.clone()
     };
     match action.as_str() {
-        "allow" | "deny" if a.rule == "ask_connect" => Ok(lock(&st.eng).ask_answer(&a.exe, action == "allow")),
-        "block" if a.rule == "ask_connect" => Ok(lock(&st.eng).ask_answer(&a.exe, false)),
+        "allow" | "deny" if a.rule == "ask_connect" => answer_ask(&st.eng, &a.exe, action == "allow"),
+        "block" if a.rule == "ask_connect" => answer_ask(&st.eng, &a.exe, false),
         "block" => do_block_app(st.eng.clone(), a.exe, Some(a.pid)).await,
         "details" => {
             show_main(&app);
@@ -2036,7 +2125,15 @@ fn health_check(eng: &Shared, traffic: u64, events_before: &mut u64, minute: boo
     let files = files_expected.then(|| collect::session_query(collect::FILE_SESSION));
     let gone = |r: &Result<(u32, u32), u32>| matches!(r, Err(4201));
     let lost: u64 = [Some(&net), files.as_ref()].into_iter().flatten().filter_map(|r| r.as_ref().ok()).map(|(a, b)| *a as u64 + *b as u64).sum();
-    let (restart_net, restart_files) = (gone(&net), files.as_ref().is_some_and(gone));
+    // Stopped by Kestryl itself meanwhile: it is closing, or file monitoring was switched off.
+    if CLOSING.load(Ordering::SeqCst) {
+        return;
+    }
+    let files_on = {
+        let e = lock(eng);
+        e.cfg.file_watch && e.health.files.is_some()
+    };
+    let (restart_net, restart_files) = (gone(&net), files_on && files.as_ref().is_some_and(gone));
     // Bytes moving on the adapters but not one network event in a minute: blinded.
     let blind = minute && *events_before > 0 && events == *events_before && traffic >= 20 * MB && !restart_net;
     if minute {
@@ -2045,7 +2142,7 @@ fn health_check(eng: &Shared, traffic: u64, events_before: &mut u64, minute: boo
     {
         let mut e = lock(eng);
         e.health.net = Some(!restart_net);
-        if files_expected {
+        if files_expected && files_on {
             e.health.files = Some(!restart_files);
         }
         e.health.lost = lost;
@@ -2092,6 +2189,7 @@ fn health_check(eng: &Shared, traffic: u64, events_before: &mut u64, minute: boo
 
 /// Firewall work queued by the engine: timed blocks ending, data-limit and ask-prompt blocks.
 fn run_fw_tasks(eng: &Shared, tasks: Vec<engine::FwTask>) {
+    let _one = firewall::changing();
     let mut changed = false;
     for t in tasks {
         match t {
@@ -2099,6 +2197,7 @@ fn run_fw_tasks(eng: &Shared, tasks: Vec<engine::FwTask>) {
                 Ok(()) => {
                     log(&format!("time is up: removed {id}"));
                     lock(eng).rule_removed(&id);
+                    save_cfg_now(eng);
                     changed = true;
                 }
                 Err(err) => log(&format!("could not remove {id}: {err}")),
@@ -2110,6 +2209,8 @@ fn run_fw_tasks(eng: &Shared, tasks: Vec<engine::FwTask>) {
                         let mut e = lock(eng);
                         if until > 0 {
                             e.cfg.expiry.insert(id.clone(), until);
+                        } else {
+                            e.cfg.expiry.remove(&id); // blocked for good: an older end time goes
                         }
                         e.blocked_apps.insert(exe.to_lowercase(), id);
                         e.dirty_cfg = true;
@@ -2122,7 +2223,12 @@ fn run_fw_tasks(eng: &Shared, tasks: Vec<engine::FwTask>) {
                     log(&format!("blocked {exe} ({why})"));
                     changed = true;
                 }
-                Err(err) => log(&format!("could not block {exe} ({why}): {err}")),
+                Err(err) => {
+                    log(&format!("could not block {exe} ({why}): {err}"));
+                    if why == engine::LIMIT_WHY {
+                        lock(eng).limit_block_failed(&exe, now_ms());
+                    }
+                }
             },
         }
     }
@@ -2144,6 +2250,19 @@ fn run_audit(eng: &Shared) {
             log(&format!("security check failed: {err}"));
             lock(eng).audit_error = err;
         }
+    }
+    // Blocks changed outside Kestryl (Windows' own firewall window) are seen even while the
+    // window is closed to the tray (it no longer reads the rules every 30 s then).
+    refresh_blocks(eng);
+}
+
+/// Reads Kestryl's firewall rules again, so the engine knows which blocks are on.
+fn refresh_blocks(eng: &Shared) {
+    if lock(eng).sim {
+        return;
+    }
+    if let Ok(v) = firewall::list() {
+        lock(eng).set_blocks(&v);
     }
 }
 
@@ -2315,16 +2434,26 @@ fn safe_loop(eng: Shared) {
     }
 }
 
-/// New Kestryl versions: a minute after start, then once a day (when switched on).
+/// New Kestryl versions: a minute after start, then once a day (when switched on). A check that
+/// failed (no internet yet after sign-in) is tried again after an hour, and one that was due
+/// while the switch was off runs within a minute of switching it on.
 fn update_loop(eng: Shared) {
-    std::thread::sleep(Duration::from_secs(60));
+    let mut next = now_ms() + 60_000;
     loop {
-        if lock(&eng).cfg.update_check {
-            if let Some(r) = update::run_check() {
-                lock(&eng).announce_update(now_ms(), &r.version, &r.notes);
-            }
+        std::thread::sleep(Duration::from_secs(30));
+        let now = now_ms();
+        // (A clock set back must not put the next check off for longer than a day.)
+        if next > now + 24 * 3_600_000 {
+            next = now;
         }
-        std::thread::sleep(Duration::from_secs(24 * 3600));
+        if now < next || !lock(&eng).cfg.update_check {
+            continue;
+        }
+        if let Some(r) = update::run_check() {
+            lock(&eng).announce_update(now_ms(), &r.version, &r.notes);
+        }
+        let failed = update::STATE.lock().map(|s| !s.err.is_empty()).unwrap_or(false);
+        next = now_ms() + if failed { 3_600_000 } else { 24 * 3_600_000 };
     }
 }
 
@@ -2450,15 +2579,21 @@ fn tick_loop(app: AppHandle, eng: Shared) {
             if let Some(a) = notify.last() {
                 e.last_toast = Some(a.clone());
             }
-            let fw: Vec<(String, String, Vec<String>)> = std::mem::take(&mut e.fw_updates)
-                .into_iter()
-                .filter_map(|d| e.cfg.domain_blocks.iter().find(|b| b.domain == d).map(|b| (b.id.clone(), b.domain.clone(), b.ips.clone())))
-                .collect();
+            // Without administrator rights the rules cannot change; every one is brought up
+            // to date at the next start that has them (`firewall_start`).
+            let mut fw = std::mem::take(&mut e.fw_updates);
+            if !e.elevated || e.sim {
+                fw.clear();
+            }
             // Only one program online / ask before connecting: filters set outside the lock.
-            if std::mem::take(&mut e.wfp_dirty) && e.elevated && !e.sim {
+            let again = e.wfp_retry_due(now);
+            if (std::mem::take(&mut e.wfp_dirty) || again) && e.elevated && !e.sim {
                 let (seq, plan) = e.wfp_request();
+                let e2 = eng.clone();
                 std::thread::spawn(move || {
-                    if let Err(err) = wfp::set_seq(seq, &plan, held_tx()) {
+                    let r = wfp::set_seq(seq, &plan, held_tx());
+                    lock(&e2).wfp_result(r.is_ok(), now_ms());
+                    if let Err(err) = r {
                         log(&format!("filters: {err}"));
                     }
                 });
@@ -2495,10 +2630,16 @@ fn tick_loop(app: AppHandle, eng: Shared) {
             if e.sim {
                 e.done_days.clear();
             } else if !e.done_days.is_empty() || (n % 60 == 0 && e.hist_dirty) {
-                e.hist_dirty = false;
-                let done = std::mem::take(&mut e.done_days);
-                let today = e.today.clone();
+                let e2 = eng.clone();
                 std::thread::spawn(move || {
+                    // One save at a time, and the numbers read once it is this one's turn: two
+                    // at once mixed up the file, or put an older copy of today back.
+                    let _saving = config::SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                    let (done, today) = {
+                        let mut e = lock(&e2);
+                        e.hist_dirty = false;
+                        (std::mem::take(&mut e.done_days), e.today.clone())
+                    };
                     for d in &done {
                         history::save(d);
                     }
@@ -2531,10 +2672,17 @@ fn tick_loop(app: AppHandle, eng: Shared) {
         if save {
             persist(&eng);
         }
-        for (id, domain, ips) in fw {
+        if !fw.is_empty() {
+            let e2 = eng.clone();
             std::thread::spawn(move || {
-                if let Err(e) = firewall::update_ips(&id, &domain, &ips) {
-                    log(&format!("domain rule update failed: {e}"));
+                // The blocks as they are when it is this update's turn: one that was removed
+                // meanwhile stays removed, and the newest address list is the one that is set.
+                let _one = firewall::changing();
+                let blocks = lock(&e2).domain_rules(&fw);
+                for b in blocks {
+                    if let Err(e) = firewall::update_ips(&b.id, &b.domain, &b.ips) {
+                        log(&format!("domain rule update failed: {e}"));
+                    }
                 }
             });
         }
@@ -2574,7 +2722,21 @@ pub fn run() {
         log("--simulate: the demo is not in this build (debug builds and --features demo have it)");
     }
     if has("--restarted") {
-        std::thread::sleep(Duration::from_millis(1500)); // let the old instance exit
+        // Let the old instance exit first: while it runs, the single-instance check would hand
+        // over to it and end this one, and then it would quit too, leaving no Kestryl at all.
+        // Up to 20 s (stopping the tracing and saving can take a while); 1.5 s without its id.
+        let old = args.iter().position(|a| a == "--restarted").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok());
+        match old {
+            Some(pid) => {
+                for _ in 0..200 {
+                    if exe_of_pid(pid).is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            None => std::thread::sleep(Duration::from_millis(1500)),
+        }
     }
     let (mut cfg, fresh) = config::load();
     if fresh {
@@ -2785,8 +2947,8 @@ pub fn run() {
             web::set_assets(asset("dash.html"), asset("brand-mark.png"));
 
             let popups = lock(&eng).cfg.popups;
-            let pause =
-                MenuItem::with_id(app, "popups", if popups { "Pause pop-ups" } else { "Resume pop-ups" }, true, None::<&str>)?;
+            let pause = MenuItem::with_id(app, "popups", pause_text(popups), true, None::<&str>)?;
+            app.manage(PauseItem(pause.clone()));
             let menu = Menu::with_items(
                 app,
                 &[
@@ -2813,13 +2975,10 @@ pub fn run() {
                             e.dirty_cfg = true;
                             e.cfg.popups
                         };
-                        let _ = pause2.set_text(if on { "Pause pop-ups" } else { "Resume pop-ups" });
+                        let _ = pause2.set_text(pause_text(on));
                     }
                     "quit" => {
-                        end_session(&eng_menu, "Kestryl was closed");
-                        collect::stop_etw();
-                        collect::stop_files();
-                        persist(&eng_menu);
+                        shutdown(&eng_menu);
                         app.exit(0);
                     }
                     _ => {}

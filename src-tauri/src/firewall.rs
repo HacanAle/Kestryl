@@ -8,6 +8,14 @@ use std::path::Path;
 
 pub const GROUP: &str = "Kestryl";
 
+/// Held while Kestryl's rules change and the engine is told about it: an address update that
+/// was already on its way must not make a rule again that the user just removed.
+pub static CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn changing() -> std::sync::MutexGuard<'static, ()> {
+    CHANGE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 pub fn rule_id(kind: &str, target: &str) -> String {
     format!("Kestryl-{kind}-{:016x}", fnv(&target.to_lowercase()))
 }
@@ -72,8 +80,7 @@ pub fn block_port(proto: &str, port: u16) -> Result<String, String> {
 
 pub fn valid_ip(s: &str) -> bool {
     let s = s.trim();
-    let (ip, mask) = s.split_once('/').unwrap_or((s, ""));
-    ip.parse::<IpAddr>().is_ok() && (mask.is_empty() || mask.parse::<u8>().is_ok_and(|m| m <= 128))
+    !s.ends_with('/') && !s.contains(char::is_whitespace) && parse_net(s).is_some()
 }
 
 pub fn block_ips(kind: &str, target: &str, ips: &[String]) -> Result<String, String> {
@@ -97,14 +104,16 @@ pub fn clean_domain(d: &str) -> Option<String> {
     let d = d.split(['/', ':', '?']).next().unwrap_or("").trim_end_matches('.');
     let ok = d.contains('.')
         && d.len() <= 253
+        && d.split('.').all(|l| !l.is_empty() && l.len() <= 63)
         && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
         && d.parse::<IpAddr>().is_err();
     ok.then(|| d.to_string())
 }
 
-/// Resolves the domain now, merges IPs already seen in DNS answers, blocks them all but the
-/// ones `shared` with sites that are not blocked (unless that would leave none).
-pub fn block_domain(domain: &str, mut known: Vec<String>, shared: &std::collections::HashSet<String>) -> Result<(String, Vec<String>), String> {
+/// The addresses to block for a domain: resolved now, plus the ones already seen in DNS
+/// answers, without the ones `shared` with sites that are not blocked (unless that would
+/// leave none).
+pub fn domain_ips(domain: &str, mut known: Vec<String>, shared: &std::collections::HashSet<String>) -> Result<Vec<String>, String> {
     use std::net::ToSocketAddrs;
     for host in [domain.to_string(), format!("www.{domain}")] {
         if let Ok(addrs) = (host.as_str(), 443).to_socket_addrs() {
@@ -124,13 +133,17 @@ pub fn block_domain(domain: &str, mut known: Vec<String>, shared: &std::collecti
     if known.is_empty() {
         return Err(format!("{domain} did not resolve to any address, so there is nothing to block yet."));
     }
-    let id = block_ips("domain", domain, &known)?;
-    Ok((id, known))
+    Ok(known)
 }
 
 /// New address list for a blocked domain's rule. Creates the rule again if it is missing
 /// (deleted, or caught between the remove and re-create of a second "Block").
 pub fn update_ips(id: &str, domain: &str, ips: &[String]) -> Result<(), String> {
+    // The id comes from config.json (any program the user runs can edit it): never another
+    // rule, which this would narrow to these addresses, or delete and replace.
+    if !is_own_rule(id) {
+        return Err(format!("{id} is not one of Kestryl's rules"));
+    }
     let list = ips.iter().filter(|i| valid_ip(i)).map(|i| ps_quote(i)).collect::<Vec<_>>().join(",");
     if list.is_empty() {
         return Ok(());
@@ -183,7 +196,12 @@ pub fn remove(id: &str) -> Result<(), String> {
     if !is_own_rule(id) {
         return Err("Only rules created by Kestryl can be removed here.".into());
     }
-    run_ps(&format!("Remove-NetFirewallRule -Name {}", ps_quote(id))).map(|_| ())
+    // A rule that is already gone (deleted in Windows' own firewall window) is what was asked for.
+    run_ps(&format!(
+        "if (Get-NetFirewallRule -Name {q} -ErrorAction SilentlyContinue) {{ Remove-NetFirewallRule -Name {q} }}",
+        q = ps_quote(id)
+    ))
+    .map(|_| ())
 }
 
 pub fn list() -> Result<Value, String> {
@@ -253,9 +271,6 @@ pub fn set_lockdown(on: bool) -> Result<String, String> {
     Ok(format!("Script lockdown is on: {} script engines and Windows tools can no longer reach the network.", hosts.len()))
 }
 
-/// Sets Windows Firewall's default for outgoing connections back to Windows' own (allow).
-/// Kestryl's Cut off is a WFP filter now (`wfp::Plan::Cut`); up to 1.9.1 it set this default
-/// to Block, which outlived Kestryl and every restart. Restore undoes that one too.
 /// Windows Firewall's default for outgoing connections is Block on all three profiles in the
 /// PC's own settings, as Kestryl <= 1.9.1's Cut off left it ("-All"), and not set by Group Policy.
 pub fn outbound_block_left_by_old_cut_off() -> bool {
@@ -268,6 +283,9 @@ if ($l -eq 3 -and $g -eq 0) { 'yes' } else { 'no' }"#,
     .unwrap_or(false)
 }
 
+/// Sets Windows Firewall's default for outgoing connections back to Windows' own (allow).
+/// Kestryl's Cut off is a WFP filter now (`wfp::Plan::Cut`); up to 1.9.1 it set this default
+/// to Block, which outlived Kestryl and every restart. Restore undoes that one too.
 pub fn restore_outbound() -> Result<(), String> {
     run_ps("Set-NetFirewallProfile -All -DefaultOutboundAction NotConfigured").map(|_| ())
 }
@@ -309,7 +327,8 @@ pub fn autostart_follow_me() {
 /// Scheduled task at logon with highest privileges: full monitoring without a UAC prompt.
 pub fn set_autostart(on: bool) -> Result<String, String> {
     if !on {
-        run_ps("Unregister-ScheduledTask -TaskName 'Kestryl' -Confirm:$false -ErrorAction SilentlyContinue")?;
+        // Without -ErrorAction: "access denied" must not be reported as switched off.
+        run_ps("if (Get-ScheduledTask -TaskName 'Kestryl' -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName 'Kestryl' -Confirm:$false }")?;
         return Ok("Kestryl will no longer start with Windows.".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
@@ -413,10 +432,15 @@ mod tests {
         assert_eq!(clean_domain("https://Pastebin.com/raw/x").as_deref(), Some("pastebin.com"));
         assert_eq!(clean_domain("1.2.3.4"), None);
         assert_eq!(clean_domain("bad domain.com"), None);
-        assert!(valid_ip("203.0.113.0/24"));
+        assert_eq!(clean_domain(".com"), None);
+        assert_eq!(clean_domain("a..b"), None);
+        assert_eq!(clean_domain("example.com.").as_deref(), Some("example.com"));
+        assert!(valid_ip("203.0.113.0/24") && valid_ip("2001:db8::/64") && valid_ip("203.0.113.7"));
+        assert!(!valid_ip("203.0.113.0/64") && !valid_ip("203.0.113.0/"));
         assert!(!valid_ip("203.0.113.0; rm"));
         assert!(rule_id("app", r"C:\X.exe").starts_with("Kestryl-app-"));
         assert!(is_own_rule("Kestryl-ip-1") && !is_own_rule("CoreNet-1"));
+        assert!(update_ips("CoreNet-DHCP-In", "x.example", &["1.2.3.4".into()]).is_err(), "never another rule");
     }
 
     /// Run by hand, NOT elevated: every change must be refused by Windows

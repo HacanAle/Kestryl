@@ -645,7 +645,8 @@ function renderDetail(full) {
       </div>`;
     $('#d-close').onclick = () => { state.sel = null; renderDetail(); renderActivity(); };
     $('#d-block').onclick = e => blockApp(p.exe, p.pid, p.name, e.currentTarget);
-    $('#d-trust').onclick = e => trust(key, !p.trusted, e.currentTarget).then(() => renderDetail(true));
+    // Fresh numbers first: the old snapshot still has it untrusted, so the button kept saying "Trust".
+    $('#d-trust').onclick = e => trust(key, !p.trusted, e.currentTarget).then(async () => { state.snap = await invoke('snapshot'); renderDetail(true); });
     $('#d-kill').onclick = e => kill(p.pid, p.name, e.currentTarget);
     if (p.exe) $('#d-show').onclick = () => reveal(p.exe);
     if ($('#d-dec')) $('#d-dec').onclick = () => { state.dec.pick = p.exe.toLowerCase(); state.dec.sig = ''; switchTab('decrypt'); };
@@ -697,7 +698,10 @@ $('#detail').addEventListener('click', async e => {
 async function renderDetailFlows() {
   if (state.sel == null || $('#detail').hidden) return;
   renderDetail(false);
-  const [flows, extra] = await Promise.all([invoke('flows', { pid: state.sel }), invoke('proc_extra', { pid: state.sel })]);
+  const pid = state.sel;
+  const [flows, extra] = await Promise.all([invoke('flows', { pid }), invoke('proc_extra', { pid })]);
+  // Another program was picked while this one loaded: its drawer must not get these.
+  if (state.sel !== pid) return;
   const box = $('#d-flows');
   if (!box) return;
   const sec = extra.secrets || [];
@@ -1040,6 +1044,17 @@ const tHeads = t => (t.tHead ? [...t.tHead.rows[0]?.cells || []] : []);
 const tKey = t => t.id || `${(t.closest('section') || {}).id || ''}:${tHeads(t).map(th => th.textContent.replace(/[↑↓]/g, '').trim()).join('|')}`;
 const SIZE = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824, TB: 1099511627776 };
 const AGO = { s: 1, m: 60, min: 60, h: 3600, d: 86400 };
+// "3/12/2026" or "12.03.2026" (this PC's date format, as `ago` writes it) -> ms, else null.
+let dateOrder = null;
+function localDate(t) {
+  const m = /^(\d{1,4})[./-](\d{1,2})[./-](\d{1,4})\.?$/.exec(t);
+  if (!m) return null;
+  if (!dateOrder) dateOrder = new Intl.DateTimeFormat().formatToParts(new Date(2001, 1, 3)).map(p => p.type).filter(x => x === 'year' || x === 'month' || x === 'day');
+  const v = {};
+  dateOrder.forEach((k, i) => (v[k] = +m[i + 1]));
+  if (!v.year || !v.month || !v.day) return null;
+  return new Date(v.year, v.month - 1, v.day).getTime();
+}
 function cellVal(td) {
   if (!td) return null;
   if (td.dataset.sv !== undefined) { const n = Number(td.dataset.sv); return td.dataset.sv !== '' && !isNaN(n) ? n : td.dataset.sv.toLowerCase(); }
@@ -1050,6 +1065,9 @@ function cellVal(td) {
   // "5m ago": newer is bigger, so the first (descending) click puts the newest first
   if (t === 'now') return 0;
   if ((m = /^(\d+)\s*(s|min|m|h|d)\b.*ago/.exec(t))) return -m[1] * AGO[m[2]];
+  // Older than a day, `ago` shows a date ("3/12/2026"): sorted by time, not as the number 3.
+  const day = localDate(t);
+  if (day != null) return -(Date.now() - day) / 1000;
   if ((m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/.exec(t))) return ((+m[1] * 256 + +m[2]) * 256 + +m[3]) * 256 + +m[4];
   if ((m = /^[~≈]?(-?\d[\d,]*(?:\.\d+)?)(?=\s|%|\/|$)/.exec(t))) return parseFloat(m[1].replace(/,/g, ''));
   return t.toLowerCase();
@@ -1279,7 +1297,7 @@ function trustedPanel() {
   return `<div class="panel sec" id="blk-trusted">
       <div class="sech">Trusted <small class="muted" style="font-weight:400">${n || ''}</small></div>
       <p class="sd">Programs and destinations you trusted raise no alerts${dests.length ? ', and traffic to trusted destinations is hidden' : ''}. Untrust one to watch it again.</p>
-      ${n > 8 ? '<div class="addrow"><input type="text" data-trust-q placeholder="Filter" spellcheck="false" style="width:260px" data-keep></div>' : ''}
+      ${n > 8 ? '<div class="addrow"><input type="text" id="trust-q" data-trust-q placeholder="Filter" spellcheck="false" style="width:260px" data-keep></div>' : ''}
       ${n ? `<div class="box" data-keep-scroll style="max-height:320px"><table class="grid"><tbody>
         ${apps.map(t => row(t, t.split('\\').pop(), 'Program · ' + t, 'data-untrust-app')).join('')}
         ${dests.map(t => row(t.target, t.target, isIpTarget(t.target) ? (t.target.includes('/') ? 'IP range' : 'IP address') : 'Website and its subdomains', 'data-untrust-dest')).join('')}
@@ -1387,7 +1405,8 @@ function renderBlocked() {
     const btn = $('#manual-go');
     const minutes = +$('#manual-min').value || null;
     const profile = $('#manual-prof') ? $('#manual-prof').value || null : null;
-    const isIp = /^[0-9a-f.:]+(\/\d+)?$/i.test(v) && /[.:]/.test(v) && !/[g-z]/i.test(v);
+    // An IPv4 address or range, or anything with ':' (IPv6); "cafe.de" is a website.
+    const isIp = isIpTarget(v);
     let ok;
     if (/\.exe$/i.test(v) && /[\\/]/.test(v)) ok = await act('block_app', { exe: v, pid: null, minutes, profile }, btn);
     else if (isIp) ok = await act('block_ip', { ip: v, minutes, profile }, btn);
@@ -1400,7 +1419,8 @@ function renderBlocked() {
   // Trusted: Untrust puts the program or destination back under watch.
   $$('#blocked [data-untrust-app]').forEach(b => (b.onclick = async () => { await trust(b.dataset.untrustApp, false, b); renderBlocked(); }));
   $$('#blocked [data-untrust-dest]').forEach(b => (b.onclick = async () => { if (await act('untrust_dest', { target: b.dataset.untrustDest }, b)) { await loadSettings(); renderBlocked(); } }));
-  $$('#blocked [data-trust-q]').forEach(i => (i.oninput = () => { const q = i.value.trim().toLowerCase(); $$('#blocked [data-trust-row]').forEach(r => (r.hidden = !!q && !r.dataset.trustRow.toLowerCase().includes(q))); }));
+  // (The id lets a redraw keep the typed text; the filter is applied again to the new rows.)
+  $$('#blocked [data-trust-q]').forEach(i => { i.oninput = () => { const q = i.value.trim().toLowerCase(); $$('#blocked [data-trust-row]').forEach(r => (r.hidden = !!q && !r.dataset.trustRow.toLowerCase().includes(q))); }; if (i.value) i.oninput(); });
   $$('#blocked [data-an]').forEach(c => (c.onchange = async () => {
     const it = an.find(i => i.id === c.dataset.an);
     const on = c.checked;
@@ -3253,11 +3273,23 @@ $('#mini-btn').onclick = () => {
 };
 try { setMini(localStorage.getItem('kestryl-mini') === '1'); } catch { /* storage off */ }
 
+// Closed to the tray or minimized: nothing is drawn, so no snapshot every second and no
+// firewall list (a PowerShell run) every 30 s. WebView2 does not always report a hidden
+// window as document.hidden, so the window itself is asked.
+const mainWin = T.window && T.window.getCurrentWindow ? T.window.getCurrentWindow() : null;
+let away = false;
+async function checkAway() {
+  try { away = document.hidden || (mainWin ? !(await mainWin.isVisible()) || (await mainWin.isMinimized()) : false); } catch { away = document.hidden; }
+  return away;
+}
 let ticking = false;
 async function tick() {
   if (ticking) return;
   ticking = true;
   try {
+    if (await checkAway()) { state.wasAway = true; return; }
+    // Back from the tray: the blocks may have changed meanwhile.
+    if (state.wasAway) { state.wasAway = false; loadRules(); }
     state.snap = await invoke('snapshot');
     feedGraph(state.snap);
     renderTop();
@@ -3286,8 +3318,8 @@ async function tick() {
   }
 }
 setInterval(tick, 1000);
-setInterval(loadRules, 30000);
-setInterval(() => { if (state.tab === 'history' && !document.hidden) loadHistory(); }, 30000);
+setInterval(() => { if (!away) loadRules(); }, 30000);
+setInterval(() => { if (state.tab === 'history' && !away) loadHistory(); }, 30000);
 tick();
 loadRules();
 loadAnalytics();

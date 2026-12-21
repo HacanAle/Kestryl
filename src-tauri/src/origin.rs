@@ -61,6 +61,16 @@ fn created_ms(path: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The file's Zone.Identifier stream, at most 64 KB: a real one is a few lines, and any program
+/// can attach one of any size to its own file (read under the engine lock, for alerts).
+fn read_zone(path: &str) -> Option<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(format!("{path}:Zone.Identifier")).ok()?;
+    let mut buf = Vec::new();
+    f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// What is known about where a program file came from.
 /// kind: download | windows | installed | store | local | gone.
 pub fn origin(path: &str) -> Value {
@@ -72,7 +82,7 @@ pub fn origin(path: &str) -> Value {
         return json!({ "kind": "gone" });
     }
     let created = created_ms(path);
-    let zone = std::fs::read_to_string(format!("{path}:Zone.Identifier")).ok();
+    let zone = read_zone(path);
     if let Some(text) = zone {
         let (zone, host_url, refr) = parse_zone(&text);
         let host = url_host(&host_url);

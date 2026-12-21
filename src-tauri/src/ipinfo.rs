@@ -181,7 +181,10 @@ pub fn lookup(raw: &str) -> Result<Value, String> {
         "geo": geo.as_ref().ok(), "geo_error": geo.as_ref().err(),
         "rdap": rdap.as_ref().ok(), "rdap_error": rdap.as_ref().err(),
     });
-    cache().lock().unwrap_or_else(|p| p.into_inner()).insert(ip, (now, out.clone()));
+    // A lookup that failed (no internet for a moment, a rate limit) is not kept for an hour.
+    if geo.is_ok() && rdap.is_ok() {
+        cache().lock().unwrap_or_else(|p| p.into_inner()).insert(ip, (now, out.clone()));
+    }
     Ok(out)
 }
 

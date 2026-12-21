@@ -328,6 +328,14 @@ pub struct AskReq {
     pub popped: u64,
 }
 
+/// Why a program over its data limit is blocked (log, and to know the block is a limit's).
+pub const LIMIT_WHY: &str = "data limit";
+
+/// Marks a limit whose block is still to be made, among the notices already given.
+fn limit_tag(l: &crate::usage::Limit) -> String {
+    format!("{}|block|{}", l.key, l.bytes)
+}
+
 /// Firewall work the main loop does outside the engine lock.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FwTask {
@@ -432,6 +440,13 @@ pub struct Engine {
     pub hist_dirty: bool,
     /// Kestryl firewall rule ids last seen (None until the first look).
     fw_known: Option<HashSet<String>>,
+    /// Rules Kestryl removed in the last minutes (id prefix, time): a security check that
+    /// read the firewall just before must not report them as deleted by someone else.
+    fw_forgot: Vec<(String, u64)>,
+    /// No new try to block a program over its data limit before this time (the last one failed).
+    limit_retry: u64,
+    /// Camera and microphone uses waiting for a signature check: when Kestryl first saw them.
+    sensor_wait: HashMap<(&'static str, String), u64>,
     pub audit: Value,
     pub audit_t: u64,
     pub audit_error: String,
@@ -446,6 +461,8 @@ pub struct Engine {
     pub proc_ends: HashMap<u32, u64>,
     /// Exe paths that still need a signature check (picked up by the process loop).
     pub sig_queue: Vec<String>,
+    /// What each checked file was (size, date): a replaced file is checked again.
+    sig_stamps: HashMap<String, (u64, u64)>,
     /// The folder every Kestryl build of this copy lives in (dev builds: ...\target\).
     own_root: String,
     /// Pop-up guard: last pop-up per rule+program, and recent pop-up times.
@@ -508,6 +525,11 @@ pub struct Engine {
     pub wfp_dirty: bool,
     /// Number of the last filter request (`wfp_request`), so an older one never wins.
     wfp_seq: u64,
+    /// An allowed program was held back: when the filters were last set again for that.
+    wfp_retry: u64,
+    /// Setting the filters failed: when to try again (0 = no need), and how often it failed.
+    wfp_again: u64,
+    wfp_fails: u32,
     /// Addresses DNS gave for a name no website block covers: ip -> that name. A blocked
     /// site sharing one (a CDN or cloud front door) must not take that name down with it.
     shared_ips: HashMap<IpAddr, String>,
@@ -591,6 +613,13 @@ impl Engine {
             proc_starts: HashMap::new(),
             proc_ends: HashMap::new(),
             sig_queue: Vec::new(),
+            sig_stamps: HashMap::new(),
+            fw_forgot: Vec::new(),
+            limit_retry: 0,
+            sensor_wait: HashMap::new(),
+            wfp_retry: 0,
+            wfp_again: 0,
+            wfp_fails: 0,
             popped: HashMap::new(),
             pop_log: VecDeque::new(),
             blocked_apps: HashMap::new(),
@@ -669,6 +698,16 @@ impl Engine {
 
     /// Takes the program and IP blocks from a firewall rule list (`firewall::list`).
     pub fn set_blocks(&mut self, v: &Value) {
+        let before: HashSet<String> = self.blocked_apps.keys().cloned().collect();
+        self.read_blocks(v);
+        // Ask mode leaves blocked programs off its allow filters: one whose block ended (time
+        // up, a profile switched off) would stay held back without a question.
+        if self.cfg.ask.on && (before.len() != self.blocked_apps.len() || before.iter().any(|k| !self.blocked_apps.contains_key(k))) {
+            self.wfp_dirty = true;
+        }
+    }
+
+    fn read_blocks(&mut self, v: &Value) {
         self.blocked_apps.clear();
         self.blocked_nets.clear();
         self.off_rules.clear();
@@ -896,7 +935,17 @@ impl Engine {
         }
         f.last = now;
         if f.hidden {
-            return; // trusted and not shown: not counted in any total
+            // Trusted and not shown: not counted in any total but Data use, which counts
+            // every byte that goes over the data plan.
+            if sc == Scope::Internet && !self.sim {
+                let u = self.usage_pend.entry(pid).or_default();
+                if outbound {
+                    u.0 += size;
+                } else {
+                    u.1 += size;
+                }
+            }
+            return;
         }
         let p = self.pstats.entry(pid).or_default();
         p.last = now;
@@ -1064,7 +1113,14 @@ impl Engine {
             if domain_is(&name, &b.domain) {
                 let mut changed = false;
                 for a in &answers {
-                    let shared = a.parse::<IpAddr>().is_ok_and(|ip| self.shared_ips.contains_key(&norm_ip(ip)));
+                    // Internet addresses only, as when the block was made (`firewall::domain_ips`):
+                    // a hosts-file answer (0.0.0.0 from ad blocking, 127.0.0.1) or a private one
+                    // from the company's DNS would block that local address for every program.
+                    let Ok(ip) = a.parse::<IpAddr>() else { continue };
+                    if scope(&ip) != Scope::Internet {
+                        continue;
+                    }
+                    let shared = self.shared_ips.contains_key(&norm_ip(ip));
                     if !shared && !b.ips.contains(a) {
                         b.ips.push(a.clone());
                         changed = true;
@@ -1177,12 +1233,33 @@ impl Engine {
         Some(ProcInfo { pid, name: base(exe), exe: exe.clone(), parent: *ppid, parent_name, ..Default::default() })
     }
 
+    /// A program was started: does its file need a signature check? Yes the first time, and
+    /// when the file is not the one that was checked (an update, or a replaced file: `stamp`
+    /// is what it is now, from `scan::stamp`). Marks it as waiting for the result.
+    pub fn want_sig(&mut self, exe: &str, stamp: (u64, u64)) -> bool {
+        let key = exe.to_lowercase();
+        let want = match self.sigs.get(&key).map(|s| s.status.as_str()) {
+            None => true,
+            Some("pending") => false,
+            _ => stamp != (0, 0) && self.sig_stamps.get(&key).is_some_and(|s| *s != stamp),
+        };
+        if want {
+            self.sigs.insert(key, SigInfo { status: "pending".into(), signer: String::new() });
+        }
+        want
+    }
+
+    /// The result of a signature check of the file as it was at `stamp`.
+    pub fn on_sig(&mut self, exe: &str, stamp: (u64, u64), sig: SigInfo) {
+        let key = exe.to_lowercase();
+        self.sig_stamps.insert(key.clone(), stamp);
+        self.sigs.insert(key, sig);
+    }
+
     /// Adds process details learnt from a start event, and queues its signature check.
     fn adopt_start(&mut self, pid: u32, at: u64) -> bool {
         let Some(info) = self.info_from_start_at(pid, at) else { return false };
-        let key = info.exe_key();
-        if !self.sigs.contains_key(&key) {
-            self.sigs.insert(key, SigInfo { status: "pending".into(), signer: String::new() });
+        if self.want_sig(&info.exe, crate::scan::stamp(&info.exe)) {
             self.sig_queue.push(info.exe.clone());
         }
         self.procs.insert(pid, info);
@@ -1550,6 +1627,11 @@ impl Engine {
         let base_out = self.family_out(pid);
         let hits = self.secrets.entry(pid).or_default();
         if let Some(h) = hits.iter_mut().find(|h| h.kind == s.kind) {
+            // More than 10 minutes after the last read: what it sent in between has nothing to
+            // do with this one, so only what it sends from now on counts.
+            if h.t + 10 * MIN < now {
+                h.base_out = base_out;
+            }
             h.t = now;
             return;
         }
@@ -1799,6 +1881,7 @@ impl Engine {
 
     /// Folds a repeat into an alert from the last 30 minutes. True when it did.
     fn merge_repeat(&mut self, now: u64, key: &str, fd: &Finding, bytes: u64) -> bool {
+        let mut worse = None;
         let Some(a) = self.alerts.iter_mut().find(|a| a.key == key && a.last + 30 * MIN > now) else { return false };
         if a.last + MIN <= now {
             a.count += 1;
@@ -1810,30 +1893,44 @@ impl Engine {
             if fd.sev > a.sev {
                 a.read = false;
             }
+            let rose = fd.sev > a.sev;
             a.sev = fd.sev;
             a.title = fd.title.clone();
             a.why = fd.why.clone();
+            if rose {
+                worse = Some(a.clone());
+            }
         }
         a.bytes_out = a.bytes_out.max(bytes);
         self.dirty_alerts = true;
+        // A low note that turns into a warning is news: it pops up like a new alert.
+        if let Some(a) = worse {
+            self.pop_up(&a, now, true);
+        }
         true
     }
 
-    fn push_alert(&mut self, a: Alert) {
-        let now = a.t;
-        if self.cfg.popups && a.sev >= self.cfg.popup_min {
-            // Pop-up guard: one per rule and program every 10 minutes, at most 4 a minute.
-            let pk = format!("{}|{}", a.rule, if a.exe.is_empty() { a.name.to_lowercase() } else { a.exe.to_lowercase() });
-            while self.pop_log.front().is_some_and(|t| *t + MIN <= now) {
-                self.pop_log.pop_front();
-            }
-            let recent = self.popped.get(&pk).is_some_and(|t| *t + 10 * MIN > now);
-            if !recent && self.pop_log.len() < 4 {
-                self.popped.insert(pk, now);
-                self.pop_log.push_back(now);
-                self.notify.push(a.clone());
-            }
+    /// Queues the pop-up for an alert, within the pop-up guard: one per rule and program every
+    /// 10 minutes (unless it got `worse`), at most 4 a minute.
+    fn pop_up(&mut self, a: &Alert, now: u64, worse: bool) {
+        if !self.cfg.popups || a.sev < self.cfg.popup_min {
+            return;
         }
+        let pk = format!("{}|{}", a.rule, if a.exe.is_empty() { a.name.to_lowercase() } else { a.exe.to_lowercase() });
+        while self.pop_log.front().is_some_and(|t| *t + MIN <= now) {
+            self.pop_log.pop_front();
+        }
+        let recent = !worse && self.popped.get(&pk).is_some_and(|t| *t + 10 * MIN > now);
+        if !recent && self.pop_log.len() < 4 {
+            self.popped.insert(pk, now);
+            self.pop_log.push_back(now);
+            self.notify.retain(|x| x.id != a.id);
+            self.notify.push(a.clone());
+        }
+    }
+
+    fn push_alert(&mut self, a: Alert) {
+        self.pop_up(&a, a.t, false);
         self.alerts.push_front(a);
         // Full: drop the oldest read low/medium alerts first, so a flood can't push out a high one.
         while self.alerts.len() > 500 {
@@ -2123,8 +2220,16 @@ impl Engine {
             let what = if u.kind == "camera" { "camera" } else { "microphone" };
             let page = if u.kind == "camera" { "Camera" } else { "Microphone" };
             // Store apps, call / browser / recording programs and trusted programs: a notice, not
-            // a warning, and only when the user wants to hear about every use.
-            if u.packaged || sensors::expected(&name) || self.is_trusted(&key) {
+            // a warning, and only when the user wants to hear about every use. A call program
+            // by name only where malware can't put one (Program Files, Windows) or with a valid
+            // signature: a spy tool named zoom.exe in Temp is judged like any other program.
+            let class_now = detect::classify(&key);
+            let sig_now = self.sigs.get(&key).map(|s| s.status.as_str());
+            let known_app = sensors::expected(&name)
+                && class_now != Class::Risky
+                && !matches!(sig_now, Some("unsigned" | "invalid" | "untrusted"))
+                && (matches!(class_now, Class::System | Class::Installed) || sig_now == Some("signed"));
+            if u.packaged || known_app || self.is_trusted(&key) {
                 self.sensor_on.insert(id);
                 if !self.sensor_notify(u.kind) {
                     continue;
@@ -2152,7 +2257,10 @@ impl Engine {
                 continue;
             }
             let sig = self.sigs.get(&key).map(|s| s.status.clone());
-            if sig.as_deref().map_or(true, |s| s == "pending") && u.start + 20_000 > now {
+            // From when Kestryl first saw it, not from when the use began: a call that was
+            // already running when Kestryl started was judged before its signature was read.
+            let since = *self.sensor_wait.entry(id.clone()).or_insert(now);
+            if sig.as_deref().map_or(true, |s| s == "pending") && since + 20_000 > now {
                 if sig.is_none() {
                     self.sigs.insert(key.clone(), crate::engine::SigInfo { status: "pending".into(), signer: String::new() });
                     self.sig_queue.push(u.app.clone());
@@ -2186,6 +2294,7 @@ impl Engine {
         }
         self.sensor_popped.retain(|_, t| *t + 10 * MIN > now);
         self.sensor_on.retain(|(k, a)| uses.iter().any(|u| u.active() && u.kind == *k && u.key() == *a));
+        self.sensor_wait.retain(|(k, a), _| uses.iter().any(|u| u.active() && u.kind == *k && u.key() == *a));
         self.sensor_uses = uses;
     }
 
@@ -2268,11 +2377,12 @@ impl Engine {
         progs.sort_by(|a, b| b.flagged.cmp(&a.flagged).then(b.out.cmp(&a.out)).then(b.inn.cmp(&a.inn)));
         let (out, inn) = progs.iter().fold((0, 0), |a, p| (a.0 + p.out, a.1 + p.inn));
         let flagged = progs.iter().any(|p| p.flagged);
+        // Counted before the list is cut to the biggest 12.
+        let others: u64 = progs.iter().filter(|p| !p.own).map(|p| p.out).sum();
+        let n = progs.iter().filter(|p| !p.own && p.out > 0).count();
         progs.truncate(12);
         let r = away::Report { id: now, start: s.start, end: now, why: s.why.into(), out, inn, progs, flagged, sim: self.sim };
-        let others: u64 = r.progs.iter().filter(|p| !p.own).map(|p| p.out).sum();
         if others >= MB || flagged {
-            let n = r.progs.iter().filter(|p| !p.own && p.out > 0).count();
             let who: Vec<String> = r
                 .progs
                 .iter()
@@ -2474,7 +2584,9 @@ impl Engine {
 
     /// Kestryl's firewall rules that disappeared without Kestryl removing them.
     pub fn fw_check(&mut self, now: u64, ids: Vec<String>) {
-        let cur: HashSet<String> = ids.into_iter().collect();
+        let t = now_ms();
+        self.fw_forgot.retain(|(_, at)| *at + 5 * MIN > t);
+        let cur: HashSet<String> = ids.into_iter().filter(|id| !self.fw_forgot.iter().any(|(p, _)| id.starts_with(p.as_str()))).collect();
         if let Some(known) = &self.fw_known {
             let gone: Vec<&String> = known.iter().filter(|k| !cur.contains(*k)).collect();
             if !gone.is_empty() && !self.sim {
@@ -2497,6 +2609,7 @@ impl Engine {
 
     /// Kestryl removed these rules itself (prefix match, e.g. all script-lockdown rules).
     pub fn fw_forget(&mut self, prefix: &str) {
+        self.fw_forgot.push((prefix.to_string(), now_ms()));
         if let Some(k) = self.fw_known.as_mut() {
             k.retain(|id| !id.starts_with(prefix));
         }
@@ -2540,17 +2653,19 @@ impl Engine {
         }
         let (today, _) = local_day_hour();
         let hits = self.usage.check(&today, self.cfg.usage_day, &self.cfg.limits);
-        if hits.is_empty() {
-            return;
+        let end = self.usage.current(&today, self.cfg.usage_day).end.clone();
+        if !hits.is_empty() {
+            self.usage_dirty = true;
         }
-        self.usage_dirty = true;
-        let end = self.usage.periods.last().map(|p| p.end.clone()).unwrap_or_default();
         for (l, used, step) in hits {
             let who = if l.key.is_empty() { "All programs together".to_string() } else { l.name.clone() };
-            let blocking = step == 100 && l.block && !l.key.is_empty() && l.key.contains('\\');
+            let wanted = step == 100 && l.block && l.key.contains('\\');
+            let blocking = wanted && self.elevated;
             let title = if step == 100 { format!("{who} reached the data limit ({} of {})", fmt_bytes(used), fmt_bytes(l.bytes)) } else { format!("{who} used 80 % of the data limit ({} of {})", fmt_bytes(used), fmt_bytes(l.bytes)) };
             let why = if blocking {
                 format!("You set this limit for {who} and chose to block it when it is reached. It is blocked until {end}, when the next period starts; remove the block on the Blocking tab to let it online sooner, or raise the limit on the Data use page.")
+            } else if wanted {
+                format!("You set this limit for {who} and chose to block it when it is reached, but blocking needs administrator rights and Kestryl runs without them now, so it is not blocked yet. Use \"Restart as administrator\" at the top: Kestryl then blocks it until {end}, when the next period starts.")
             } else if step == 100 {
                 format!("You set a monthly limit of {} for {who}. Nothing was blocked; raise the limit or turn on blocking on the Data use page.", fmt_bytes(l.bytes))
             } else {
@@ -2561,18 +2676,89 @@ impl Engine {
                 Some(pid) => self.raise(now, pid, fd, Dest::default()),
                 None => self.raise_sys(now, fd, &who),
             }
-            if blocking {
-                let until = local_midnight_ms(&end).unwrap_or(now + 30 * 24 * HOUR);
-                self.fw_tasks.push(FwTask::Block { exe: l.key.clone(), until, why: "data limit".into() });
+            if wanted {
+                self.usage.current(&today, self.cfg.usage_day).told.push(limit_tag(&l));
             }
         }
+        self.block_over_limit(now, &today, &end);
+    }
+
+    /// Programs over their limit that still have to be blocked: once each, as soon as Kestryl
+    /// may change the firewall (after a restart as administrator, or a first try that failed).
+    fn block_over_limit(&mut self, now: u64, today: &str, end: &str) {
+        if !self.elevated || now < self.limit_retry {
+            return;
+        }
+        let day = self.cfg.usage_day;
+        let told = &mut self.usage.current(today, day).told;
+        let due: Vec<crate::usage::Limit> = self.cfg.limits.iter().filter(|l| l.block && told.contains(&limit_tag(l))).cloned().collect();
+        if due.is_empty() {
+            return;
+        }
+        told.retain(|t| !due.iter().any(|l| *t == limit_tag(l)));
+        self.usage_dirty = true;
+        let until = local_midnight_ms(end).unwrap_or(now + 30 * 24 * HOUR);
+        for l in due {
+            // Blocked by the user for good: stays that way (a time limit would end it).
+            if self.blocked_apps.contains_key(&l.key) && !self.cfg.expiry.contains_key(&crate::firewall::rule_id("app", &l.key)) {
+                continue;
+            }
+            self.fw_tasks.push(FwTask::Block { exe: l.key, until, why: LIMIT_WHY.into() });
+        }
+    }
+
+    /// The firewall refused the block of a program over its limit: tried again in 5 minutes.
+    pub fn limit_block_failed(&mut self, exe: &str, now: u64) {
+        let Some(tag) = self.cfg.limits.iter().find(|l| l.key.eq_ignore_ascii_case(exe)).map(limit_tag) else { return };
+        let (today, _) = local_day_hour();
+        let p = self.usage.current(&today, self.cfg.usage_day);
+        if !p.told.contains(&tag) {
+            p.told.push(tag);
+        }
+        self.usage_dirty = true;
+        self.limit_retry = now + 5 * MIN;
+    }
+
+    /// Sets (bytes > 0) or removes the limit of a program (key "" = all programs together). A
+    /// block made by the old limit ends when the new one is not reached.
+    pub fn set_limit(&mut self, key: &str, name: &str, bytes: u64, block: bool, now: u64) -> Result<String, String> {
+        if bytes > 0 && bytes < MB {
+            return Err("A limit needs to be at least 1 MB.".into());
+        }
+        let bytes = bytes.min(1 << 50);
+        let block = block && !key.is_empty();
+        self.cfg.limits.retain(|l| l.key != key);
+        if bytes > 0 {
+            self.cfg.limits.push(crate::usage::Limit { key: key.to_string(), name: name.to_string(), bytes, block });
+        }
+        self.dirty_cfg = true;
+        let mut msg = if bytes > 0 { "Limit saved.".to_string() } else { "Limit removed.".to_string() };
+        if key.is_empty() {
+            return Ok(msg);
+        }
+        let (today, _) = local_day_hour();
+        let p = self.usage.current(&today, self.cfg.usage_day);
+        let used = p.apps.get(key).map_or(0, |a| a.out + a.inn);
+        let end = local_midnight_ms(&p.end).unwrap_or(0);
+        // A limit's block ends with the period (an hour apart when the clocks change in between).
+        let id = crate::firewall::rule_id("app", key);
+        if (bytes == 0 || !block || used < bytes) && self.cfg.expiry.get(&id).is_some_and(|t| t.abs_diff(end) <= HOUR) {
+            self.cfg.expiry.insert(id, now);
+            msg += " Its block ends within a minute.";
+        }
+        Ok(msg)
     }
 
     /// Blocks whose time is up go to the main loop for removal.
     fn check_expiry(&mut self, now: u64) {
+        // Only an administrator can remove the rule. The end time is kept until the rule is
+        // gone (`rule_removed`), or a block whose removal failed would stay for good.
+        if !self.elevated {
+            return;
+        }
         let due: Vec<String> = self.cfg.expiry.iter().filter(|(_, t)| **t <= now).map(|(id, _)| id.clone()).collect();
         for id in due {
-            self.cfg.expiry.remove(&id);
+            self.cfg.expiry.insert(id.clone(), now + 5 * MIN); // the next try, if this one fails
             self.dirty_cfg = true;
             if !self.fw_tasks.contains(&FwTask::Remove(id.clone())) {
                 self.fw_tasks.push(FwTask::Remove(id));
@@ -2588,8 +2774,42 @@ impl Engine {
             p.rules.retain(|r| r != id);
         }
         self.cfg.domain_blocks.retain(|b| b.id != id);
+        self.blocked_apps.retain(|_, v| v != id);
+        self.blocked_nets.retain(|(v, _)| v != id);
+        self.off_rules.remove(id);
         self.fw_forget(id);
         self.dirty_cfg = true;
+    }
+
+    /// Takes a rule out of the blocks in force (its profile is off) or back in.
+    pub fn rule_paused(&mut self, id: &str, off: bool) {
+        if off {
+            self.off_rules.insert(id.to_string());
+            self.blocked_apps.retain(|_, v| v != id);
+            self.blocked_nets.retain(|(v, _)| v != id);
+        } else {
+            self.off_rules.remove(id);
+        }
+    }
+
+    /// Website blocks and their addresses as they are now, for the firewall rules of `domains`.
+    pub fn domain_rules(&self, domains: &[String]) -> Vec<crate::config::DomainBlock> {
+        self.cfg.domain_blocks.iter().filter(|b| domains.contains(&b.domain)).cloned().collect()
+    }
+
+    /// The filters could not be set: up to five more tries, each a little later.
+    pub fn wfp_result(&mut self, ok: bool, now: u64) {
+        self.wfp_fails = if ok { 0 } else { self.wfp_fails + 1 };
+        self.wfp_again = if ok || self.wfp_fails > 5 { 0 } else { now + 10_000 * self.wfp_fails as u64 };
+    }
+
+    /// True once when it is time to try the filters again.
+    pub fn wfp_retry_due(&mut self, now: u64) -> bool {
+        let due = self.wfp_again != 0 && now >= self.wfp_again;
+        if due {
+            self.wfp_again = 0;
+        }
+        due
     }
 
     /// Rules that must be on and off for the profile in force: (on, off).
@@ -2638,6 +2858,41 @@ impl Engine {
         (self.wfp_seq, self.wfp_plan())
     }
 
+    /// May this program connect to `host` through the HTTPS-decryption proxy? While a session
+    /// runs, every program that follows Windows' proxy setting connects through Kestryl, and
+    /// Kestryl's own connections pass Windows Firewall's program blocks and every filter plan
+    /// (they let Kestryl itself through). So the proxy applies them: a blocked program, or one
+    /// that Cut off, "Only one program online" or "Ask before connecting" keeps offline, stays
+    /// offline. `exe` "" = the program could not be identified.
+    pub fn proxy_may_connect(&mut self, now: u64, exe: &str, host: &str, port: u16) -> bool {
+        use crate::wfp::Plan;
+        let k = exe.to_lowercase();
+        if !k.is_empty() && self.is_own_exe(&k) {
+            return true;
+        }
+        if !k.is_empty() && self.blocked_apps.contains_key(&k) {
+            return false;
+        }
+        match self.wfp_plan() {
+            Plan::Off => true,
+            Plan::Cut => false,
+            Plan::Only { apps, dirs } => {
+                !k.is_empty()
+                    && (apps.iter().any(|a| a.eq_ignore_ascii_case(&k)) || dirs.iter().any(|d| k.starts_with(&format!("{}\\", d.trim_end_matches('\\').to_lowercase()))))
+            }
+            Plan::Allow { apps } => {
+                if k.is_empty() {
+                    return false;
+                }
+                if apps.contains(&k) || windows_owned(&k) {
+                    return true;
+                }
+                self.on_held(now, exe, host, port); // asked about, as when a filter holds it
+                false
+            }
+        }
+    }
+
     /// A connection one of Kestryl's WFP filters held back (`app` is WFP's device path).
     pub fn on_held(&mut self, now: u64, app: &str, remote: &str, port: u16) {
         let exe = crate::collect::display_path(app);
@@ -2655,7 +2910,16 @@ impl Engine {
             }
             return;
         }
-        if !self.cfg.ask.on || self.cfg.ask.allowed.contains(&key) || self.blocked_apps.contains_key(&key) || self.is_own_exe(&key) {
+        if !self.cfg.ask.on || self.blocked_apps.contains_key(&key) || self.is_own_exe(&key) {
+            return;
+        }
+        if self.cfg.ask.allowed.contains(&key) {
+            // Allowed, yet held back: its drive was not there when the filters were set (a USB
+            // or encrypted drive opened later). Set again, at most every 10 seconds.
+            if now >= self.wfp_retry + 10_000 {
+                self.wfp_retry = now;
+                self.wfp_dirty = true;
+            }
             return;
         }
         // Windows' own programs are never asked about. The filters list the common ones; any
@@ -2670,13 +2934,30 @@ impl Engine {
         // more keep each version in its own folder (...\Claude_6.28899.6.0_x64__...\), so every
         // update would look like a new program, held back until answered. After a restart
         // that installed updates, many apps were offline at once. Same program: allowed.
+        // Only a validly signed file, by the same publisher when the older one's is known: a
+        // look-alike folder name alone (any program can make "...\app-1.0.9999\app.exe" in a
+        // folder of the user's) must not get past the question.
         let vk = version_free(&key);
-        if vk != key && std::path::Path::new(&exe).is_file() && self.cfg.ask.allowed.iter().any(|a| version_free(a) == vk) {
-            log(&format!("ask: allowed {exe}, an update of a program already allowed"));
-            self.cfg.ask.allowed.push(key);
-            self.dirty_cfg = true;
-            self.wfp_dirty = true;
-            return;
+        let prev = (vk != key).then(|| self.cfg.ask.allowed.iter().find(|a| version_free(a) == vk).cloned()).flatten();
+        if let Some(prev) = prev.filter(|_| std::path::Path::new(&exe).is_file()) {
+            let was = self.sigs.get(&prev).filter(|s| s.status == "signed").map(|s| s.signer.clone());
+            match self.sigs.get(&key).map(|s| (s.status.clone(), s.signer.clone())) {
+                Some((st, signer)) if st == "signed" && was.as_ref().is_none_or(|w| *w == signer) => {
+                    log(&format!("ask: allowed {exe}, an update of a program already allowed (signed by {signer})"));
+                    self.cfg.ask.allowed.push(key);
+                    self.dirty_cfg = true;
+                    self.wfp_dirty = true;
+                    return;
+                }
+                // Not checked yet: decided at its next try, a few seconds from now.
+                None => {
+                    self.sigs.insert(key.clone(), SigInfo { status: "pending".into(), signer: String::new() });
+                    self.sig_queue.push(exe);
+                    return;
+                }
+                Some((st, _)) if st == "pending" => return,
+                _ => {} // unsigned, or someone else's signature: asked about like any new program
+            }
         }
         let name = exe.rsplit('\\').next().unwrap_or(&exe).to_string();
         let dest = remote.parse::<IpAddr>().ok().and_then(|ip| self.dns.get(&norm_ip(ip)).cloned()).unwrap_or_else(|| remote.to_string());
@@ -2764,6 +3045,10 @@ impl Engine {
         if allow {
             if !self.cfg.ask.allowed.contains(&key) {
                 self.cfg.ask.allowed.push(key.clone());
+            }
+            // "Block" was the answer before: that rule goes, or it would stay offline.
+            if let Some(id) = self.blocked_apps.get(&key) {
+                self.fw_tasks.push(FwTask::Remove(id.clone()));
             }
             self.known.insert(key);
             self.dirty_cfg = true;
@@ -3391,6 +3676,11 @@ mod tests {
         e.on_dns(1, 7, "cdn.bad.example", vec!["2.2.2.2".parse().unwrap()], 0);
         assert_eq!(e.fw_updates, vec!["bad.example".to_string()]);
         assert_eq!(e.cfg.domain_blocks[0].ips.len(), 2);
+        // A hosts-file or private answer never joins the block.
+        e.fw_updates.clear();
+        e.on_dns(2, 7, "bad.example", vec!["0.0.0.0".parse().unwrap(), "127.0.0.1".parse().unwrap(), "10.1.2.3".parse().unwrap()], 0);
+        assert!(e.fw_updates.is_empty());
+        assert_eq!(e.cfg.domain_blocks[0].ips.len(), 2);
     }
 
     #[test]
@@ -3560,17 +3850,56 @@ mod tests {
             std::fs::write(f, b"x").unwrap();
         }
         let mut e = eng();
-        e.known.insert(old.display().to_string().to_lowercase());
+        let (oldk, newk) = (old.display().to_string().to_lowercase(), new.display().to_string().to_lowercase());
+        e.known.insert(oldk.clone());
         e.ask_start();
         e.wfp_dirty = false;
-        // The new version: allowed from its next try, no question.
+        let signed = |who: &str| SigInfo { status: "signed".into(), signer: who.into() };
+        e.sigs.insert(oldk.clone(), signed("App Inc"));
+        // Its signature is checked first; nothing is asked meanwhile.
+        e.on_held(500, &new.display().to_string(), "203.0.113.5", 443);
+        assert!(e.ask_pending.is_empty() && !e.wfp_dirty && e.sig_queue.len() == 1);
+        // The new version, signed by the same publisher: allowed from its next try, no question.
+        e.sigs.insert(newk.clone(), signed("App Inc"));
         e.on_held(1000, &new.display().to_string(), "203.0.113.5", 443);
         assert!(e.ask_pending.is_empty() && e.wfp_dirty);
-        assert!(e.cfg.ask.allowed.contains(&new.display().to_string().to_lowercase()));
+        assert!(e.cfg.ask.allowed.contains(&newk));
         // Another program in the new folder is still asked about.
         e.on_held(2000, &other.display().to_string(), "203.0.113.5", 443);
         assert_eq!(e.ask_pending.len(), 1);
+        // A look-alike folder with an unsigned file, or one signed by someone else, is asked about.
+        e.cfg.ask.allowed.retain(|a| *a != newk);
+        e.ask_pending.clear();
+        e.sigs.insert(newk.clone(), SigInfo { status: "unsigned".into(), signer: String::new() });
+        e.on_held(3000, &new.display().to_string(), "203.0.113.5", 443);
+        assert_eq!(e.ask_pending.len(), 1, "unsigned look-alike");
+        e.ask_pending.clear();
+        e.sigs.insert(newk.clone(), signed("Evil Ltd"));
+        e.on_held(4000, &new.display().to_string(), "203.0.113.5", 443);
+        assert_eq!(e.ask_pending.len(), 1, "another publisher");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_decryption_proxy_keeps_blocked_and_held_programs_offline() {
+        let mut e = eng();
+        let (good, bad, other) = (r"c:\program files\good\good.exe", r"c:\users\a\bad.exe", r"c:\users\a\new.exe");
+        assert!(e.proxy_may_connect(1, other, "example.com", 443), "nothing on: through");
+        e.blocked_apps.insert(bad.into(), "Kestryl-app-1".into());
+        assert!(!e.proxy_may_connect(1, bad, "example.com", 443), "a blocked program");
+        e.cfg.ask.on = true;
+        e.cfg.ask.allowed = vec![good.into()];
+        assert!(e.proxy_may_connect(1, good, "example.com", 443));
+        assert!(!e.proxy_may_connect(1, other, "example.com", 443), "not allowed yet");
+        assert_eq!(e.ask_pending.len(), 1, "and asked about");
+        assert!(!e.proxy_may_connect(1, "", "example.com", 443), "unknown program");
+        e.cfg.ask.on = false;
+        e.only = Some(OnlyApp { name: "good.exe".into(), apps: vec![good.into()], dirs: vec![], start: 0, until: 0 });
+        assert!(e.proxy_may_connect(1, good, "example.com", 443));
+        assert!(!e.proxy_may_connect(1, other, "example.com", 443), "only one program");
+        e.only = None;
+        e.cut = true;
+        assert!(!e.proxy_may_connect(1, good, "example.com", 443), "cut off");
     }
 
     #[test]
@@ -3680,13 +4009,125 @@ mod tests {
         e.check_limits(10_000);
         assert!(e.alerts.iter().any(|a| a.rule == "data_limit" && a.sev == 1));
         assert!(e.fw_tasks.is_empty(), "80 %: a note only");
+        assert!(!e.elevated);
         e.usage.add(&today, 1, &key, "steam.exe", 200 * MB, 0);
         e.check_limits(20_000);
-        assert!(e.alerts.iter().any(|a| a.rule == "data_limit" && a.sev == 2));
+        let a = e.alerts.iter().find(|a| a.rule == "data_limit" && a.sev == 2).expect("alert");
+        assert!(e.fw_tasks.is_empty() && a.why.contains("not blocked yet"), "without administrator rights it says so: {}", a.why);
+        // Restarted as administrator: blocked then, without a second alert.
+        e.elevated = true;
+        e.check_limits(25_000);
+        assert_eq!(e.alerts.iter().filter(|a| a.rule == "data_limit").count(), 2);
         let until = e.fw_tasks.iter().find_map(|t| match t { FwTask::Block { exe, until, .. } if *exe == key => Some(*until), _ => None }).expect("blocked");
         assert!(until > now_ms(), "until the next period");
         e.check_limits(30_000);
         assert_eq!(e.fw_tasks.len(), 1, "once");
+        // The firewall refused it: tried again later, not at once.
+        e.fw_tasks.clear();
+        e.limit_block_failed(&key, 30_000);
+        e.check_limits(40_000);
+        assert!(e.fw_tasks.is_empty());
+        e.check_limits(30_000 + 5 * MIN);
+        assert_eq!(e.fw_tasks.len(), 1);
+        // Blocked now; a higher limit lifts the block, one still reached does not.
+        let id = crate::firewall::rule_id("app", &key);
+        e.blocked_apps.insert(key.clone(), id.clone());
+        e.cfg.expiry.insert(id.clone(), until);
+        assert!(e.set_limit(&key, "steam.exe", 10, true, 50_000).is_err());
+        assert_eq!(e.cfg.limits.len(), 1, "a refused limit leaves the old one");
+        e.set_limit(&key, "steam.exe", 900 * MB, true, 50_000).unwrap();
+        assert_eq!(e.cfg.expiry[&id], until);
+        e.set_limit(&key, "steam.exe", 5000 * MB, true, 50_000).unwrap();
+        e.fw_tasks.clear();
+        e.check_expiry(60_000);
+        assert_eq!(e.fw_tasks, vec![FwTask::Remove(id.clone())]);
+        // A block the user made for good is never turned into one that ends.
+        e.cfg.expiry.clear();
+        e.fw_tasks.clear();
+        e.set_limit(&key, "steam.exe", 1000 * MB, true, 70_000).unwrap();
+        e.check_limits(30 * MIN);
+        assert!(e.fw_tasks.is_empty());
+    }
+
+    #[test]
+    fn hidden_trusted_traffic_counts_as_data_use() {
+        let mut e = eng();
+        add_proc(&mut e, 50, "backup.exe", r"C:\Program Files\Backup\backup.exe", "signed", "Backup Inc");
+        e.cfg.trusted_dests.push(crate::config::TrustedDest { target: "203.0.113.0/24".into(), show: false });
+        e.rebuild_trust();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        e.on_packet(1000, 50, Proto::Tcp, ip, 443, 50_000, 5 * MB, true);
+        e.on_packet(1000, 50, Proto::Tcp, ip, 443, 50_000, MB, false);
+        e.on_packet(1000, 50, Proto::Tcp, "192.168.1.9".parse().unwrap(), 445, 50_001, 9 * MB, true);
+        assert!(e.flows.values().any(|f| f.hidden), "hidden everywhere else");
+        e.tick(2000);
+        e.fold_usage();
+        let p = e.usage.periods.last().expect("a period");
+        assert_eq!(p.totals(), (5 * MB, MB));
+    }
+
+    #[test]
+    fn a_replaced_program_is_checked_again() {
+        let mut e = eng();
+        let exe = r"C:\Program Files\App\app.exe";
+        assert!(e.want_sig(exe, (10, 1)), "first time");
+        assert!(!e.want_sig(exe, (10, 1)), "already waiting");
+        e.on_sig(exe, (10, 1), SigInfo { status: "signed".into(), signer: "App Inc".into() });
+        assert!(!e.want_sig(exe, (10, 1)), "same file");
+        assert!(!e.want_sig(exe, (0, 0)), "gone or not readable");
+        assert!(e.want_sig(exe, (12, 2)), "another file now");
+        assert_eq!(e.sigs[&exe.to_lowercase()].status, "pending");
+    }
+
+    #[test]
+    fn a_note_that_turns_into_a_warning_pops_up() {
+        let mut e = eng();
+        let fd = |sev: u8| Finding { rule: "inbound", sev, title: "t".into(), why: "w".into(), group: "g".into() };
+        e.raise_sys(1000, fd(1), "Windows");
+        assert!(e.notify.is_empty(), "low: no pop-up");
+        e.raise_sys(5000, fd(3), "Windows");
+        assert_eq!((e.alerts.len(), e.notify.len(), e.notify[0].sev), (1, 1, 3));
+        e.raise_sys(6000, fd(3), "Windows");
+        assert_eq!(e.notify.len(), 1, "a plain repeat stays quiet");
+    }
+
+    #[test]
+    fn a_call_running_before_kestryl_waits_for_its_signature() {
+        let mut e = eng();
+        let now = 60 * MIN;
+        let u = Use { kind: "camera", app: r"C:\Program Files\Cam\camapp.exe".into(), packaged: false, start: now - 30 * MIN, stop: 0 };
+        e.on_sensors(now, vec![u.clone()]);
+        assert!(e.alerts.is_empty(), "no verdict before the signature check");
+        e.sigs.insert(u.key(), SigInfo { status: "signed".into(), signer: "Cam Inc".into() });
+        e.on_sensors(now + 3000, vec![u]);
+        assert_eq!(e.alerts.iter().map(|a| a.sev).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn ask_mode_follows_blocks_that_end() {
+        let mut e = eng();
+        let exe = r"c:\tools\a.exe".to_string();
+        e.cfg.ask.on = true;
+        e.cfg.ask.allowed = vec![exe.clone()];
+        e.blocked_apps.insert(exe.clone(), "Kestryl-app-1".into());
+        assert_eq!(e.wfp_plan(), crate::wfp::Plan::Allow { apps: vec![] });
+        e.wfp_dirty = false;
+        e.set_blocks(&json!({ "rules": [], "cut_off": false }));
+        assert!(e.wfp_dirty, "the block is gone: allowed again");
+        // Allowed but held back all the same: the filters are set again, not every time.
+        e.wfp_dirty = false;
+        e.on_held(100_000, &exe, "203.0.113.5", 443);
+        assert!(e.wfp_dirty && e.ask_pending.is_empty());
+        e.wfp_dirty = false;
+        e.on_held(101_000, &exe, "203.0.113.5", 443);
+        assert!(!e.wfp_dirty);
+        // Setting them failed: a few more tries.
+        e.wfp_result(false, 200_000);
+        assert!(!e.wfp_retry_due(201_000) && e.wfp_retry_due(210_000) && !e.wfp_retry_due(220_000));
+        for _ in 0..6 {
+            e.wfp_result(false, 300_000);
+        }
+        assert!(!e.wfp_retry_due(u64::MAX), "gives up after a while");
     }
 
     #[test]
@@ -3700,8 +4141,16 @@ mod tests {
             crate::config::Profile { name: "Work".into(), rules: vec!["Kestryl-app-4".into()] },
         ];
         e.check_expiry(10_000);
+        assert!(e.fw_tasks.is_empty() && e.cfg.expiry.contains_key("Kestryl-domain-1"), "without administrator rights: kept for later");
+        e.elevated = true;
+        e.check_expiry(10_000);
         assert_eq!(e.fw_tasks, vec![FwTask::Remove("Kestryl-domain-1".into())]);
         assert!(e.cfg.expiry.contains_key("Kestryl-ip-2"));
+        e.fw_tasks.clear();
+        e.check_expiry(20_000);
+        assert!(e.fw_tasks.is_empty());
+        e.check_expiry(10_000 + 5 * MIN);
+        assert_eq!(e.fw_tasks.len(), 1, "not removed yet (it failed): tried again");
         e.rule_removed("Kestryl-domain-1");
         assert!(e.cfg.domain_blocks.is_empty() && !e.cfg.profiles[0].rules.contains(&"Kestryl-domain-1".to_string()));
         e.cfg.profile = "Gaming".into();
@@ -3891,6 +4340,13 @@ mod tests {
         let a = e.alerts.iter().find(|a| a.rule == "fw_rules_removed").expect("alert");
         assert!(a.title.starts_with("1 of"), "{}", a.title); // only the ip rule; the script one was ours
         assert!(a.system);
+        // Removed by Kestryl while a security check was running: its old list still has the rule.
+        let mut e = eng();
+        e.fw_check(1000, vec!["Kestryl-app-1".into()]);
+        e.fw_forget("Kestryl-app-1");
+        e.fw_check(2000, vec!["Kestryl-app-1".into()]);
+        e.fw_check(3000, vec![]);
+        assert!(e.alerts.is_empty(), "{:?}", e.alerts);
     }
 
     #[test]
@@ -3912,6 +4368,17 @@ mod tests {
         assert!(cam.iter().any(|a| a.sev == 1 && a.name == "chat.exe"));
         e.on_sensors(now + 3000, vec![u(r"C:\Users\a\AppData\Local\Temp\x.exe", 0)]);
         assert_eq!(e.alerts.iter().filter(|a| a.rule == "cam_mic").count(), 2); // still on: no repeat
+        // A call program's name in Temp is no call program; one in a user folder waits for its
+        // signature and is a notice once it is valid.
+        e.sigs.insert(r"c:\users\a\appdata\local\temp\zoom.exe".into(), SigInfo { status: "unsigned".into(), signer: String::new() });
+        e.on_sensors(now + 6000, vec![u(r"C:\Users\a\AppData\Local\Temp\zoom.exe", 0)]);
+        assert!(e.alerts.iter().any(|a| a.rule == "cam_mic" && a.sev == 3 && a.name == "zoom.exe"), "fake zoom.exe");
+        let teams = r"C:\Users\a\AppData\Local\Microsoft\Teams\current\Teams.exe";
+        e.on_sensors(now + 9000, vec![u(teams, 0)]);
+        assert!(!e.alerts.iter().any(|a| a.exe == teams), "waits for the signature");
+        e.sigs.insert(teams.to_lowercase(), SigInfo { status: "signed".into(), signer: "Microsoft Corporation".into() });
+        e.on_sensors(now + 12_000, vec![u(teams, 0)]);
+        assert!(!e.alerts.iter().any(|a| a.rule == "cam_mic" && a.exe == teams), "signed: no warning");
     }
 
     #[test]

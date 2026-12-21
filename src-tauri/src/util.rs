@@ -501,8 +501,14 @@ pub fn own_output(cmd: &mut std::process::Command) -> std::io::Result<std::proce
 
 /// `Command::spawn()` for a program Kestryl starts and does not wait for (explorer.exe).
 pub fn own_spawn(cmd: &mut std::process::Command) -> std::io::Result<()> {
-    let child = cmd.spawn()?;
-    own_child_started(child.id());
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    own_child_started(pid);
+    // Its end is noted, or whatever program gets this process id next would pass as Kestryl's own.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        own_child_exited(pid);
+    });
     Ok(())
 }
 
@@ -674,9 +680,17 @@ pub fn is_elevated() -> bool {
 
 pub fn log(msg: &str) {
     use std::io::Write;
+    // One writer at a time, and at 2 MB the log moves to kestryl.old.log (replacing the one
+    // before): a failure that repeats (a filter, a firewall update) must not fill the disk.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
     let dir = crate::config::dir();
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("kestryl.log")) {
+    let path = dir.join("kestryl.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+        let _ = std::fs::rename(&path, dir.join("kestryl.old.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{} {}", now_ms() / 1000, msg);
     }
 }

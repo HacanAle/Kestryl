@@ -403,10 +403,30 @@ fn open_worked(status: u32) -> bool {
     (status as i32) >= 0 && status != STATUS_REPARSE
 }
 
-/// "\Device\HarddiskVolume3" -> "C:" for every drive letter.
-fn device_map() -> &'static Vec<(String, String)> {
-    static M: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    M.get_or_init(|| {
+/// "\Device\HarddiskVolume3" -> "C:" for every drive letter. Read again after a minute: a USB
+/// stick or an unlocked encrypted drive gets its letter after Kestryl started.
+fn device_map() -> std::sync::Arc<Vec<(String, String)>> {
+    device_map_fresh(60_000)
+}
+
+/// The drive map, read again when it is older than `max_age` ms.
+fn device_map_fresh(max_age: u64) -> std::sync::Arc<Vec<(String, String)>> {
+    type Map = (u64, std::sync::Arc<Vec<(String, String)>>);
+    static M: std::sync::Mutex<Option<Map>> = std::sync::Mutex::new(None);
+    let now = now_ms();
+    let mut m = M.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((t, v)) = m.as_ref() {
+        if *t + max_age > now && *t <= now {
+            return v.clone();
+        }
+    }
+    let v = std::sync::Arc::new(read_device_map());
+    *m = Some((now, v.clone()));
+    v
+}
+
+fn read_device_map() -> Vec<(String, String)> {
+    {
         #[allow(unused_mut)]
         let mut v = Vec::new();
         #[cfg(windows)]
@@ -421,15 +441,24 @@ fn device_map() -> &'static Vec<(String, String)> {
             }
         }
         v
-    })
+    }
 }
 
 /// Kernel file path -> normal path with a drive letter.
 pub fn display_path(p: &str) -> String {
     let l = p.to_ascii_lowercase();
-    for (dev, drive) in device_map() {
-        if l.starts_with(dev.as_str()) && l.as_bytes().get(dev.len()) == Some(&b'\\') {
-            return format!("{drive}{}", &p[dev.len()..]);
+    let find = |map: &[(String, String)]| {
+        map.iter()
+            .find(|(dev, _)| l.starts_with(dev.as_str()) && l.as_bytes().get(dev.len()) == Some(&b'\\'))
+            .map(|(dev, drive)| format!("{drive}{}", &p[dev.len()..]))
+    };
+    if let Some(s) = find(&device_map()) {
+        return s;
+    }
+    // A volume not in the map may have just got its letter: looked up again, at most every 5 s.
+    if l.starts_with(r"\device\harddiskvolume") {
+        if let Some(s) = find(&device_map_fresh(5_000)) {
+            return s;
         }
     }
     p.to_string()
@@ -596,8 +625,11 @@ pub fn proc_loop(eng: Shared, sig_tx: Sender<String>) {
                     detect::remote_tool(&n.to_lowercase()).map(|l| (pid.as_u32(), n, l))
                 })
                 .collect();
+            // What each program file is now (size, date), read before the lock: a file that is
+            // not the one checked before (an update, a replaced file) is checked again.
+            let stamps: Vec<(u64, u64)> = infos.iter().map(|i| if i.exe.is_empty() { (0, 0) } else { crate::scan::stamp(&i.exe) }).collect();
             let mut e = lock(&eng);
-            for mut i in infos {
+            for (mut i, stamp) in infos.into_iter().zip(stamps) {
                 if i.exited && i.exe.is_empty() {
                     // Only a start whose program had not long exited: the id may be reused.
                     if let Some(s) = e.info_from_start_at(i.pid, now.saturating_sub(10_000)) {
@@ -607,12 +639,8 @@ pub fn proc_loop(eng: Shared, sig_tx: Sender<String>) {
                 if i.exited {
                     i.gone = now;
                 }
-                if !i.exe.is_empty() {
-                    let k = i.exe_key();
-                    if !e.sigs.contains_key(&k) {
-                        e.sigs.insert(k, SigInfo { status: "pending".into(), signer: String::new() });
-                        let _ = sig_tx.send(i.exe.clone());
-                    }
+                if !i.exe.is_empty() && e.want_sig(&i.exe, stamp) {
+                    let _ = sig_tx.send(i.exe.clone());
                 }
                 e.procs.insert(i.pid, i);
             }
@@ -664,15 +692,21 @@ pub fn sig_loop(eng: Shared, rx: Receiver<String>) {
 }}
 ConvertTo-Json -InputObject @($o) -Compress"#
         );
-        let res: Vec<serde_json::Value> = match run_ps(&script) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+        // The files as they are checked: a result is only kept for the file it was read from.
+        let stamps: Vec<(u64, u64)> = batch.iter().map(|p| crate::scan::stamp(p)).collect();
+        // With a time limit: one hung check must not stop every later one.
+        let (res, worked): (Vec<serde_json::Value>, bool) = match run_ps_timeout(&script, 120) {
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(v) => (v, true),
+                Err(_) => (vec![], false),
+            },
             Err(e) => {
                 log(&format!("signature check failed: {e}"));
-                vec![]
+                (vec![], false)
             }
         };
         let mut e = lock(&eng);
-        for p in &batch {
+        for (p, stamp) in batch.iter().zip(stamps) {
             let hit = res.iter().find(|v| v["p"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(p)));
             let (status, signer) = match hit {
                 Some(v) => {
@@ -690,8 +724,10 @@ ConvertTo-Json -InputObject @($o) -Compress"#
             // Unsigned programs and anything in temp or download folders also get a Defender scan.
             let class = detect::classify(&p.to_lowercase());
             let scan = class != detect::Class::System && (class == detect::Class::Risky || matches!(status.as_str(), "unsigned" | "invalid" | "untrusted"));
-            e.sigs.insert(p.to_lowercase(), SigInfo { status, signer });
-            if scan && std::path::Path::new(p).is_file() {
+            // A check that did not run leaves no stamp, so the next start of the program
+            // checks it again (`want_sig`).
+            e.on_sig(p, if worked { stamp } else { (0, 0) }, SigInfo { status, signer });
+            if worked && scan && std::path::Path::new(p).is_file() {
                 e.queue_scan(p);
             }
         }

@@ -47,7 +47,7 @@ $r.proxy = [pscustomobject]@{ on = ([int]$is.ProxyEnable -eq 1); server = [strin
 $hp = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $kin = $false
 $r.hosts = @(Get-Content -LiteralPath $hp -ErrorAction SilentlyContinue | ForEach-Object {
-  if ($_ -like '# >>> Kestryl*') { $kin = $true } elseif ($_ -like '# <<< Kestryl*') { $kin = $false } elseif (-not $kin) { ($_ -replace '#.*$', '').Trim() } } | Where-Object { $_ })
+  if ($_ -like '# >>> Kestryl*') { $kin = $true } elseif ($_ -like '# <<< Kestryl*') { $kin = $false } else { $l = ($_ -replace '#.*$', '').Trim(); if (-not $kin -or $l -notmatch '^0\.0\.0\.0\s') { $l } } } | Where-Object { $_ })
 $st = New-Object System.Collections.ArrayList
 function Add-St($where, $name, $cmd) {
   $c = [string]$cmd; $exe = ''

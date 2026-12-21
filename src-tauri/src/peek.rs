@@ -233,9 +233,23 @@ fn text(b: &[u8], max: usize) -> String {
                 after_login -= 1;
                 return "•••••• (login, hidden by Kestryl)".to_string();
             }
-            if low.trim_end() == "auth login" {
-                after_login = 2;
+            let cmd = low.trim_end();
+            // SMTP "AUTH LOGIN" (user and password follow), or with the user name on the line;
+            // a bare "AUTH PLAIN" / IMAP "AUTHENTICATE PLAIN" sends the login on the next line.
+            if cmd == "auth login" || cmd == "auth plain" || imap_cmd(cmd).is_some_and(|c| c == "authenticate plain" || c == "authenticate login") {
+                after_login = if cmd.ends_with("login") { 2 } else { 1 };
                 return l.to_string();
+            }
+            if low.starts_with("auth login ") {
+                after_login = 1;
+                return format!("{}•••••• (hidden by Kestryl)", &l[.."auth login ".len()]);
+            }
+            // IMAP "a001 LOGIN user password".
+            if let Some(c) = imap_cmd(&low) {
+                if c.starts_with("login ") {
+                    let keep = l.len() - c.len() + "login ".len();
+                    return format!("{}•••••• (hidden by Kestryl)", &l[..keep]);
+                }
             }
             for p in ["pass ", "auth plain ", "authorization: ", "proxy-authorization: ", "cookie: ", "set-cookie: "] {
                 if low.starts_with(p) {
@@ -246,6 +260,12 @@ fn text(b: &[u8], max: usize) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// An IMAP command without its tag ("a001 login x y" -> "login x y").
+fn imap_cmd(low: &str) -> Option<&str> {
+    let (tag, rest) = low.split_once(' ')?;
+    (!tag.is_empty() && tag.len() <= 12 && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')).then_some(rest)
 }
 
 fn hex(b: &[u8], n: usize) -> String {
@@ -355,6 +375,14 @@ struct Conv {
     first_out: Vec<u8>,
     names: Vec<String>,
     seen: HashSet<(bool, u32, usize)>,
+    /// A TCP segment began with a TLS record header: an HTTPS connection the capture joined
+    /// after its start (no ClientHello seen).
+    tls_rec: bool,
+}
+
+/// A TLS record header: content type 20-23, version 3.0-3.4, a length TLS allows.
+fn tls_record(b: &[u8]) -> bool {
+    b.len() >= 5 && (0x14..=0x17).contains(&b[0]) && b[1] == 3 && b[2] <= 4 && (1..=16_640).contains(&(u16::from_be_bytes([b[3], b[4]]) as usize))
 }
 
 const METHODS: [&str; 9] = ["GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "CONNECT ", "PROPFIND "];
@@ -378,7 +406,9 @@ fn judge(c: &Conv) -> Value {
         if c.rport == 53 || c.lport == 53 {
             set("dns", "plain", "DNS name lookups (not encrypted). The names are listed below.".into());
             v["names"] = json!(c.names);
-        } else if c.rport == 443 && c.first_out.first().is_some_and(|b| b & 0x80 != 0) {
+        } else if c.rport == 443 && c.first_out.first().is_some_and(|b| b & 0xC0 != 0) {
+            // Long headers (0x80) start a connection, short ones (0x40, the fixed bit) carry it
+            // on: a capture that joined later sees only those.
             set("quic", "encrypted", "Standard encryption: QUIC (HTTP/3, the newer form of HTTPS). Nobody on the way, Kestryl included, can read the contents.".into());
         } else if matches!(c.rport, 51820 | 500 | 4500 | 1194) {
             set("vpn", "encrypted", "A VPN tunnel (WireGuard, IPsec or OpenVPN): encrypted.".into());
@@ -401,6 +431,10 @@ fn judge(c: &Conv) -> Value {
         v["sni"] = json!(sni);
         v["alpn"] = json!(alpn);
         v["tls"] = json!(ver);
+        return v;
+    }
+    if c.tls_rec {
+        set("tls", "encrypted", "Standard encryption (TLS): the capture began after the connection was set up, so the server name was not seen. Nobody on the way, Kestryl included, can read the contents.".into());
         return v;
     }
     if starts(o, "SSH-") || starts(i, "SSH-") {
@@ -476,6 +510,9 @@ pub fn analyze(target: IpAddr, port: Option<u16>, secs: u64, pkts: &[Pkt], demo:
         total += 1;
         c.packets += 1;
         let pl = s.payload;
+        if s.tcp && tls_record(pl) {
+            c.tls_rec = true;
+        }
         if out {
             c.out_bytes += pl.len() as u64;
             if c.first_out.is_empty() && !pl.is_empty() {
@@ -716,6 +753,26 @@ mod tests {
         let smtp = text(b"EHLO x\r\nAUTH LOGIN\r\ndXNlcg==\r\ncGFzcw==\r\nMAIL FROM:<a@b>\r\n", 500);
         assert!(!smtp.contains("dXNlcg==") && !smtp.contains("cGFzcw==") && smtp.contains("MAIL FROM"), "{smtp}");
         assert_eq!(by("custom")["rport"], 4444);
+    }
+
+    #[test]
+    fn logins_in_mail_protocols_are_hidden() {
+        let t = text(b"EHLO x\r\nAUTH LOGIN dXNlcg==\r\ncGFzcw==\r\nMAIL FROM:<a@b>\r\n", 500);
+        assert!(!t.contains("dXNlcg==") && !t.contains("cGFzcw==") && t.contains("MAIL FROM"), "{t}");
+        let t = text(b"AUTH PLAIN\r\nAHVzZXIAcGFzcw==\r\nQUIT\r\n", 500);
+        assert!(!t.contains("AHVzZXIAcGFzcw==") && t.contains("QUIT"), "{t}");
+        let t = text(b"a001 LOGIN alice s3cret\r\na002 SELECT INBOX\r\n", 500);
+        assert!(!t.contains("s3cret") && !t.contains("alice") && t.contains("a001 LOGIN") && t.contains("SELECT INBOX"), "{t}");
+    }
+
+    #[test]
+    fn https_joined_part_way_is_encrypted_not_custom() {
+        let mut rec = vec![0x17, 3, 3, 0x03, 0xE8];
+        rec.extend(noise(1000, 7));
+        let frames = vec![tcp_frame(ME, SRV, 50010, 443, 1, &rec)];
+        let v = analyze("203.0.113.9".parse().unwrap(), None, 10, &parse_pcapng(&pcapng(&frames)), false);
+        assert_eq!(v["convs"][0]["kind"], "tls", "{v}");
+        assert!(!tls_record(b"GET / HTTP/1.1") && !tls_record(&[0x17, 3, 3, 0, 0]));
     }
 
     #[test]

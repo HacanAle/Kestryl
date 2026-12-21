@@ -113,8 +113,16 @@ fn serve(l: TcpListener, stop: Arc<AtomicBool>, token: String, eng: Shared) {
                 CONNS.fetch_add(1, Ordering::Relaxed);
                 let (token, eng) = (token.clone(), eng.clone());
                 std::thread::spawn(move || {
+                    // Counted down however the thread ends: a panic must not use up a slot
+                    // for good (after 16 the dashboard would answer no one).
+                    struct Slot;
+                    impl Drop for Slot {
+                        fn drop(&mut self) {
+                            CONNS.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _slot = Slot;
                     let _ = handle(s, &token, &eng);
-                    CONNS.fetch_sub(1, Ordering::Relaxed);
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(150)),
@@ -193,7 +201,13 @@ fn handle(mut s: TcpStream, token: &str, eng: &Shared) -> std::io::Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(8)))?;
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
+    // 10 s for the whole request: one byte every few seconds would otherwise hold one of the
+    // 16 slots for hours, and 16 such clients would shut everyone out.
+    let start = std::time::Instant::now();
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Ok(());
+        }
         let n = s.read(&mut chunk)?;
         if n == 0 {
             return Ok(());

@@ -293,7 +293,7 @@ pub fn flow_rules(p: &ProcView, x: &FlowFacts) -> Vec<Finding> {
                 group.clone(),
             )),
             Share | Paste | Bot if x.out >= 20 * KB => {
-                let own_app = kind == Bot && matches!(name.as_str(), "discord.exe" | "telegram.exe" | "slack.exe");
+                let own_app = kind == Bot && matches!(name.as_str(), "discord.exe" | "discordptb.exe" | "discordcanary.exe" | "discorddevelopment.exe" | "telegram.exe" | "slack.exe");
                 if !own_app {
                     let label = match kind {
                         Share => "a file-sharing site",

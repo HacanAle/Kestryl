@@ -216,18 +216,53 @@ pub const DEFAULT_THEME: &str = "system";
 
 /// Returns the config and whether this is the first run.
 pub fn load() -> (Config, bool) {
-    match std::fs::read_to_string(dir().join("config.json")) {
-        Ok(s) => (parse(&s), false),
-        Err(_) => (Config::default(), true),
+    load_from(&dir())
+}
+
+fn load_from(d: &std::path::Path) -> (Config, bool) {
+    let p = d.join("config.json");
+    let mut r = std::fs::read(&p);
+    // Another program (a backup, a virus scan) can hold the file for a moment. Only a missing
+    // file is a first run: anything else would be replaced by empty settings at the next save.
+    for _ in 0..20 {
+        match &r {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => break,
+        }
+        r = std::fs::read(&p);
     }
+    let Ok(raw) = r else { return (Config::default(), true) };
+    let s = String::from_utf8_lossy(&raw);
+    if serde_json::from_str::<Config>(s.trim_start_matches('\u{feff}')).is_err() {
+        // Kept for a look by hand: the next save writes a whole new file.
+        let _ = std::fs::write(d.join("config.bad.json"), &raw);
+    }
+    (parse(&s), false)
 }
 
 fn parse(s: &str) -> Config {
-    let mut c: Config = serde_json::from_str(s).unwrap_or_default();
+    let s = s.trim_start_matches('\u{feff}');
+    let mut c: Config = serde_json::from_str(s).unwrap_or_else(|_| salvage(s));
     if !c.theme_chosen {
         c.theme = DEFAULT_THEME.into();
     }
     c
+}
+
+/// One value of the wrong kind (edited by hand, or written by another version) must not cost
+/// the user every other setting, the blocks and trusted programs among them: each setting that
+/// can be read is kept, the others get their default.
+fn salvage(s: &str) -> Config {
+    use serde_json::{Map, Value};
+    let Ok(Value::Object(found)) = serde_json::from_str::<Value>(s) else { return Config::default() };
+    let mut good = Map::new();
+    for (k, v) in found {
+        let one: Map<String, Value> = [(k.clone(), v.clone())].into_iter().collect();
+        if serde_json::from_value::<Config>(Value::Object(one)).is_ok() {
+            good.insert(k, v);
+        }
+    }
+    serde_json::from_value(Value::Object(good)).unwrap_or_default()
 }
 
 fn write_atomic(name: &str, data: &str) {
@@ -237,7 +272,14 @@ fn write_atomic(name: &str, data: &str) {
 pub fn write_atomic_in(d: &std::path::Path, name: &str, data: &str) {
     let _ = std::fs::create_dir_all(d);
     let tmp = d.join(format!("{name}.tmp"));
-    if std::fs::write(&tmp, data).is_ok() {
+    // On the disk before it replaces the old file: after a power cut a renamed file can
+    // otherwise be there with nothing in it.
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()
+    });
+    if written.is_ok() {
         let _ = std::fs::rename(&tmp, d.join(name));
     }
 }
@@ -278,6 +320,33 @@ mod tests {
         assert_eq!(parse(r#"{"theme":"dark","theme_chosen":true}"#).theme, "dark");
         assert_eq!(parse(r#"{"theme":"kestryl","theme_chosen":true}"#).theme, "kestryl");
         assert_eq!(parse("not json").theme, "system");
+    }
+
+    #[test]
+    fn one_bad_value_does_not_reset_the_others() {
+        let c = parse(r#"{"upload_mb":"lots","home_country":"JP","trusted":["c:\\a\\b.exe"],"muted":5,"newer":{"a":1}}"#);
+        assert_eq!(c.upload_mb, Config::default().upload_mb);
+        assert_eq!(c.home_country, "JP");
+        assert_eq!(c.trusted, vec![r"c:\a\b.exe".to_string()]);
+        assert!(c.muted.is_empty());
+        assert_eq!(c.extra["newer"]["a"], 1);
+        // Notepad can put a byte order mark in front.
+        assert_eq!(parse("\u{feff}{\"home_country\":\"GB\"}").home_country, "GB");
+    }
+
+    #[test]
+    fn only_a_missing_file_is_a_first_run() {
+        let d = dir().join("config-load-test");
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(load_from(&d).1, "no file yet");
+        write_atomic_in(&d, "config.json", r#"{"upload_mb":"x","home_country":"JP"}"#);
+        let (c, fresh) = load_from(&d);
+        assert!(!fresh);
+        assert_eq!(c.home_country, "JP");
+        assert!(d.join("config.bad.json").exists(), "the damaged file is kept");
+        std::fs::write(d.join("config.json"), [0u8; 40]).unwrap();
+        assert!(!load_from(&d).1, "an empty or damaged file is not a first run");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

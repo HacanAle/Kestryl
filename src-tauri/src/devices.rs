@@ -155,6 +155,8 @@ fn parse_oui(text: &str) -> Oui {
             if let Ok(v) = u32::from_str_radix(&hex[..6], 16) {
                 short.insert(v, name);
             }
+        } else if !(1..=48).contains(&bits) {
+            continue; // a MAC has 48 bits; more would break the lookup's shift
         } else if let Ok(v) = u64::from_str_radix(&format!("{hex:0<12}")[..12], 16) {
             long.push((bits, v, name));
         }
@@ -446,7 +448,8 @@ pub fn parse_dns(b: &[u8]) -> Vec<(String, RData)> {
         return out;
     }
     let qd = u16::from_be_bytes([b[4], b[5]]) as usize;
-    let rr = (u16::from_be_bytes([b[6], b[7]]) + u16::from_be_bytes([b[8], b[9]]) + u16::from_be_bytes([b[10], b[11]])) as usize;
+    // Added as usize: three u16 counts can overflow a u16 (a made-up packet from the network).
+    let rr = u16::from_be_bytes([b[6], b[7]]) as usize + u16::from_be_bytes([b[8], b[9]]) as usize + u16::from_be_bytes([b[10], b[11]]) as usize;
     let mut i = 12;
     for _ in 0..qd {
         let Some((_, j)) = read_name(b, i) else { return out };
@@ -978,7 +981,7 @@ pub fn merge(key: &str, subnet: &str, gw: &str, devs: Vec<Device>, now: u64) -> 
         net.last_scan = now;
         net.subnet = subnet.into();
         net.gateway = gw.into();
-        net.devices.truncate(2000);
+        cap(&mut net.devices);
         save(&st.store);
         new
     })
@@ -1061,10 +1064,30 @@ pub fn passive(nets: &[(Ipv4Addr, u8, String)], now: u64) -> Vec<Device> {
             }
         }
         if changed {
+            cap(&mut net.devices);
             save(&st.store);
         }
         new
     })
+}
+
+const MAX_DEVICES: usize = 2000;
+
+/// At most `MAX_DEVICES` per network: the ones seen longest ago go (ones you named last). Cutting
+/// the end of the list dropped the newest, so each one was "new" again at every scan.
+fn cap(devs: &mut Vec<Device>) {
+    let excess = devs.len().saturating_sub(MAX_DEVICES);
+    if excess == 0 {
+        return;
+    }
+    let mut order: Vec<(bool, u64, usize)> = devs.iter().enumerate().map(|(i, d)| (!d.custom.is_empty(), d.last, i)).collect();
+    order.sort_unstable();
+    let gone: HashSet<usize> = order.iter().take(excess).map(|x| x.2).collect();
+    let mut i = 0;
+    devs.retain(|_| {
+        i += 1;
+        !gone.contains(&(i - 1))
+    });
 }
 
 pub fn set_stage(s: &str) {
@@ -1145,6 +1168,19 @@ pub fn view(now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_list_drops_the_devices_seen_longest_ago() {
+        let d = |mac: &str, last: u64, custom: &str| Device { mac: mac.into(), last, custom: custom.into(), ..Default::default() };
+        let mut v: Vec<Device> = (0..MAX_DEVICES).map(|i| d(&format!("m{i}"), 100 + i as u64, "")).collect();
+        v[0].custom = "My TV".into(); // seen longest ago, but named
+        v.push(d("new", 10_000, ""));
+        cap(&mut v);
+        assert_eq!(v.len(), MAX_DEVICES);
+        assert!(v.iter().any(|x| x.mac == "new"), "the newest stays");
+        assert!(v.iter().any(|x| x.mac == "m0"), "a named one stays");
+        assert!(!v.iter().any(|x| x.mac == "m1"), "the oldest unnamed one goes");
+    }
 
     /// Run by hand (no administrator needed): scans this PC's network and prints what it found.
     #[test]

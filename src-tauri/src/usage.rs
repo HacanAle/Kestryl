@@ -87,13 +87,19 @@ impl Usage {
     /// The period for `today`, started (and older ones trimmed) when the date passed its end.
     pub fn current(&mut self, today: &str, start_day: u32) -> &mut Period {
         let (s, e) = period_of(today, start_day);
-        if self.periods.last().is_none_or(|p| p.start != s) {
-            self.periods.push(Period { start: s, end: e, ..Default::default() });
-            while self.periods.len() > KEEP {
-                self.periods.remove(0);
+        // Not only the last one: a clock that was wrong for a moment starts another period, and
+        // back at the right time a second, empty one with these dates would count from zero.
+        let i = match self.periods.iter().position(|p| p.start == s) {
+            Some(i) => i,
+            None => {
+                self.periods.push(Period { start: s, end: e, ..Default::default() });
+                while self.periods.len() > KEEP {
+                    self.periods.remove(0);
+                }
+                self.periods.len() - 1
             }
-        }
-        self.periods.last_mut().expect("just pushed")
+        };
+        &mut self.periods[i]
     }
 
     pub fn add(&mut self, today: &str, start_day: u32, key: &str, name: &str, out: u64, inn: u64) {
@@ -168,18 +174,19 @@ impl Usage {
         out
     }
 
-    /// The Data use page: the periods, and one period's programs with their limits.
-    pub fn view(&self, start: Option<&str>, limits: &[Limit], blocked: &HashMap<String, String>) -> Value {
-        let periods: Vec<Value> = self
-            .periods
+    /// The Data use page: the periods (newest first, none from a clock that was set ahead), and
+    /// one period's programs with their limits.
+    pub fn view(&self, today: &str, start: Option<&str>, limits: &[Limit], blocked: &HashMap<String, String>) -> Value {
+        let mut known: Vec<&Period> = self.periods.iter().filter(|p| p.start.as_str() <= today).collect();
+        known.sort_by(|a, b| b.start.cmp(&a.start));
+        let periods: Vec<Value> = known
             .iter()
-            .rev()
             .map(|p| {
                 let (o, i) = p.totals();
                 json!({ "start": p.start, "end": p.end, "out": o, "in": i, "partial": p.partial })
             })
             .collect();
-        let Some(p) = start.and_then(|s| self.periods.iter().find(|p| p.start == s)).or(self.periods.last()) else {
+        let Some(p) = start.and_then(|s| known.iter().find(|p| p.start == s)).or(known.first()) else {
             return json!({ "periods": periods, "period": Value::Null, "limits": limits });
         };
         let mut apps: Vec<(&String, &App)> = p.apps.iter().collect();
@@ -232,9 +239,22 @@ mod tests {
         assert_eq!(u.periods.len(), 2);
         assert_eq!(u.periods[1].apps[r"c:\a\steam.exe"].out, MB);
         assert!(u.check("2026-12-01", 1, &lim).is_empty());
-        let v = u.view(Some("2026-11-01"), &lim, &HashMap::new());
+        let v = u.view("2026-12-01", Some("2026-11-01"), &lim, &HashMap::new());
         assert_eq!(v["period"]["apps"][0]["name"], "steam.exe");
         assert_eq!(v["periods"][0]["start"], "2026-12-01");
+    }
+
+    #[test]
+    fn a_wrong_clock_does_not_start_the_period_again() {
+        let mut u = Usage::default();
+        u.add("2026-11-26", 1, "a", "a", 5 * MB, 0);
+        u.add("2027-03-01", 1, "a", "a", MB, 0); // clock a few months ahead
+        u.add("2026-11-26", 1, "a", "a", 2 * MB, 0);
+        assert_eq!(u.periods.iter().filter(|p| p.start == "2026-11-01").count(), 1);
+        let v = u.view("2026-11-26", None, &[], &HashMap::new());
+        assert_eq!(v["period"]["start"], "2026-11-01");
+        assert_eq!(v["period"]["out"], 7 * MB);
+        assert_eq!(v["periods"].as_array().unwrap().len(), 1, "the period from the wrong clock is not shown");
     }
 
     #[test]

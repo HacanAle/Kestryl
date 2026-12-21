@@ -279,6 +279,63 @@ fn mask_json(v: &mut Value, reveal: bool, n: &mut usize) {
     }
 }
 
+/// JSON that does not parse (cut short at the size limit): `"key": "value"` and `"key": 123`
+/// pairs with a sensitive key are hidden all the same. (text, hidden count)
+fn mask_json_text(s: &str) -> (String, usize) {
+    let b = s.as_bytes();
+    // End of the JSON string that starts at `i` (the opening quote): the index after its close.
+    let string_end = |i: usize| -> Option<usize> {
+        let mut j = i + 1;
+        while j < b.len() {
+            match b[j] {
+                b'\\' => j += 2,
+                b'"' => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
+        None
+    };
+    let skip_ws = |mut j: usize| {
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    };
+    let (mut out, mut n, mut i, mut last) = (String::with_capacity(s.len()), 0, 0, 0);
+    while i < b.len() {
+        if b[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let Some(kend) = string_end(i) else { break };
+        let c = skip_ws(kend);
+        if c >= b.len() || b[c] != b':' || !sensitive(&s[i + 1..kend - 1]) {
+            i = kend;
+            continue;
+        }
+        let v = skip_ws(c + 1);
+        let vend = if v < b.len() && b[v] == b'"' {
+            string_end(v).unwrap_or(b.len())
+        } else {
+            let mut j = v;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b"+-.".contains(&b[j])) {
+                j += 1;
+            }
+            j
+        };
+        if vend > v {
+            let val = s[v..vend].trim_matches('"');
+            out.push_str(&s[last..v]);
+            out.push_str(&format!("\"{}\"", hidden(val)));
+            n += 1;
+            last = vend;
+        }
+        i = vend.max(kend);
+    }
+    out.push_str(&s[last.min(s.len())..]);
+    (out, n)
+}
+
 fn header<'a>(h: &'a [(String, String)], name: &str) -> &'a str {
     h.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).unwrap_or("")
 }
@@ -295,7 +352,8 @@ fn describe_body(e: &Entry, reveal: bool) -> (String, String, usize) {
     if enc.contains("gzip") {
         let mut s = Vec::new();
         use std::io::Read;
-        if flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut s).is_ok() || !s.is_empty() {
+        // At most 4 MB unpacked: a small "zip bomb" must not fill the memory.
+        if flate2::read::GzDecoder::new(&body[..]).take(4 << 20).read_to_end(&mut s).is_ok() || !s.is_empty() {
             body = s;
             note = "(sent gzip-compressed, shown unpacked) ".into();
         }
@@ -314,6 +372,11 @@ fn describe_body(e: &Entry, reveal: bool) -> (String, String, usize) {
             let t: String = serde_json::to_string_pretty(&v).unwrap_or_default().chars().take(16_000).collect();
             return ("json".into(), format!("{note}{t}{cut}"), n);
         }
+        if !reveal {
+            let (t, n) = mask_json_text(&String::from_utf8_lossy(&body));
+            let t: String = t.chars().take(16_000).collect();
+            return ("json".into(), format!("{note}{t}{cut}"), n);
+        }
     }
     if ctype.contains("multipart/form-data") {
         let boundary = ctype.split("boundary=").nth(1).unwrap_or("").trim_matches('"').to_string();
@@ -321,15 +384,20 @@ fn describe_body(e: &Entry, reveal: bool) -> (String, String, usize) {
         let b = raw.split("boundary=").nth(1).unwrap_or(&boundary).trim_matches('"');
         let text = String::from_utf8_lossy(&body);
         let mut parts = Vec::new();
+        let mut n = 0;
         for p in text.split(&format!("--{b}")).filter(|p| p.contains("Content-Disposition") || p.contains("content-disposition")) {
             let (h, v) = p.split_once("\r\n\r\n").unwrap_or((p, ""));
             let v = v.trim_end_matches("\r\n");
-            let field = |k: &str| h.split(';').find_map(|x| x.trim().strip_prefix(&format!("{k}=")).map(|s| s.trim_matches('"').to_string())).unwrap_or_default();
+            // Only the Content-Disposition line: a Content-Type line after it is not part of
+            // the last value (it made `name="pin"` read as `pin"\r\nContent-Type: ...`).
+            let disp = h.lines().find(|l| l.to_ascii_lowercase().starts_with("content-disposition")).unwrap_or("");
+            let field = |k: &str| disp.split(';').find_map(|x| x.trim().strip_prefix(&format!("{k}=")).map(|s| s.trim_matches('"').to_string())).unwrap_or_default();
             let (name, file) = (field("name"), field("filename"));
             let printable = v.chars().take(400).all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t');
             parts.push(if !file.is_empty() {
                 format!("FILE \"{file}\" (field {name}, {})", fmt_bytes(v.len() as u64))
             } else if !reveal && sensitive(&name) {
+                n += 1;
                 format!("{name} = {}", hidden(v))
             } else if printable {
                 format!("{name} = {}", v.chars().take(400).collect::<String>())
@@ -337,7 +405,7 @@ fn describe_body(e: &Entry, reveal: bool) -> (String, String, usize) {
                 format!("{name} = binary, {}", fmt_bytes(v.len() as u64))
             });
         }
-        return ("files".into(), format!("{note}{}{cut}", parts.join("\n")), 0);
+        return ("files".into(), format!("{note}{}{cut}", parts.join("\n")), n);
     }
     let printable = body.iter().take(4096).filter(|c| c.is_ascii_graphic() || c.is_ascii_whitespace() || **c >= 0x80).count();
     let sample = body.len().min(4096).max(1);
@@ -692,9 +760,12 @@ fn install_ca(der: &[u8]) -> Result<String, String> {
     tp
 }
 
-/// Removes the session certificate (by thumbprint) and any leftover Kestryl inspection certificate.
+/// Removes the session certificate and any leftover Kestryl inspection certificate. Only ones
+/// with Kestryl's subject: the thumbprint `_tp` comes from config.json, in the user's folder
+/// where any program the user runs can edit it, and must not make the elevated Kestryl delete
+/// another root (an antivirus' or a company's) by naming its thumbprint.
 #[cfg(windows)]
-pub fn remove_ca(tp: &str) -> Result<(), String> {
+pub fn remove_ca(_tp: &str) -> Result<(), String> {
     use windows::Win32::Security::Cryptography::*;
     let store = root_store()?;
     let mut doomed: Vec<*mut CERT_CONTEXT> = Vec::new();
@@ -704,7 +775,7 @@ pub fn remove_ca(tp: &str) -> Result<(), String> {
         if c.is_null() {
             break;
         }
-        let ours = thumbprint(c).is_ok_and(|t| t.eq_ignore_ascii_case(tp)) || subject(c).contains(SUBJECT);
+        let ours = subject(c).contains(SUBJECT);
         if ours {
             doomed.push(unsafe { CertDuplicateCertificateContext(Some(c)) });
         }
@@ -882,7 +953,17 @@ pub struct Ctx {
     client: Arc<rustls::ClientConfig>,
     /// Hosts whose program refused the temporary certificate: passed through from then on.
     pinned: Mutex<HashSet<String>>,
+    /// The engine, for the blocks and filters the proxy applies itself (none in a test).
+    eng: Option<Shared>,
 }
+
+/// The proxy's connections are Kestryl's own, and Kestryl passes its blocks and filters: a
+/// program they keep offline must not get out through it (see `Engine::proxy_may_connect`).
+fn may_connect(ctx: &Ctx, exe: &str, host: &str, port: u16) -> bool {
+    ctx.eng.as_ref().is_none_or(|e| lock(e).proxy_may_connect(now_ms(), exe, host, port))
+}
+
+const REFUSED: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// The program behind a connection to the proxy, from the TCP table.
 fn client_pid(peer_port: u16, proxy_port: u16) -> u32 {
@@ -1065,6 +1146,10 @@ async fn handle(mut client: TcpStream, peer: SocketAddr, ctx: Arc<Ctx>) {
     let chosen = !exe.is_empty() && exe.to_lowercase() == ctx.exe;
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(target, 443);
+        if !may_connect(&ctx, &exe, &host, port) {
+            let _ = client.write_all(REFUSED).await;
+            return;
+        }
         let (up, _guard) = match connect_up(&host, port, pid).await {
             Ok(u) => u,
             Err(_) => {
@@ -1120,6 +1205,10 @@ async fn handle(mut client: TcpStream, peer: SocketAddr, ctx: Arc<Ctx>) {
             None => (rest_url, "/"),
         };
         let (host, port) = split_host_port(hp, 80);
+        if !may_connect(&ctx, &exe, &host, port) {
+            let _ = client.write_all(REFUSED).await;
+            return;
+        }
         let Ok((mut up, _guard)) = connect_up(&host, port, pid).await else {
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
             return;
@@ -1179,6 +1268,10 @@ fn launch(listener: std::net::TcpListener, ctx: Arc<Ctx>) -> Result<tokio::sync:
 
 /// Starts a session for one program (administrator; the caller checked the password).
 pub fn start(eng: &Shared, exe: &str, name: &str, minutes: u64) -> Result<Info, String> {
+    // One start at a time: two clicks at once both found no session and both installed a
+    // certificate and changed the proxy; the first one's was then never removed.
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _one = STARTING.lock().unwrap_or_else(|p| p.into_inner());
     if locked(&LIVE).is_some() {
         return Err("A decryption session is already running.".into());
     }
@@ -1203,12 +1296,8 @@ pub fn start(eng: &Shared, exe: &str, name: &str, minutes: u64) -> Result<Info, 
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let backup = proxy_snapshot();
     // Saved first: if Kestryl dies mid-session, the next start puts everything back.
-    let cfg = {
-        let mut e = lock(eng);
-        e.cfg.decrypt.restore = Some(backup.clone());
-        e.take_cfg_for_save()
-    };
-    crate::config::save(&cfg);
+    lock(eng).cfg.decrypt.restore = Some(backup.clone());
+    save_cfg(eng);
     let tp = match install_ca(&ca.der) {
         Ok(tp) => tp,
         Err(err) => {
@@ -1216,16 +1305,13 @@ pub fn start(eng: &Shared, exe: &str, name: &str, minutes: u64) -> Result<Info, 
             return Err(format!("Windows refused the temporary certificate: {err}"));
         }
     };
-    {
-        let mut e = lock(eng);
-        e.cfg.decrypt.tp = tp.clone();
-        crate::config::save(&e.take_cfg_for_save());
-    }
+    lock(eng).cfg.decrypt.tp = tp.clone();
+    save_cfg(eng);
     if let Err(err) = set_proxy(port, &backup) {
         finish_cleanup(eng, &tp);
         return Err(err);
     }
-    let ctx = Arc::new(Ctx { exe: exe_l.clone(), port, ca, client, pinned: Mutex::new(HashSet::new()) });
+    let ctx = Arc::new(Ctx { exe: exe_l.clone(), port, ca, client, pinned: Mutex::new(HashSet::new()), eng: Some(eng.clone()) });
     let stop = match launch(listener, ctx) {
         Ok(s) => s,
         Err(err) => {
@@ -1250,18 +1336,36 @@ fn finish_cleanup(eng: &Shared, tp: &str) {
     if let Some(b) = &backup {
         restore_proxy(b);
     }
-    if let Err(e) = remove_ca(tp) {
-        log(&format!("removing the inspection certificate failed: {e}"));
-    }
-    let cfg = {
+    // Not removed: the thumbprint stays saved, so the next start tries again (a mark when it
+    // is not known; leftovers are also found by name).
+    let left = match remove_ca(tp) {
+        Ok(()) => String::new(),
+        Err(e) => {
+            log(&format!("removing the inspection certificate failed: {e}"));
+            if tp.is_empty() { "unknown".to_string() } else { tp.to_string() }
+        }
+    };
+    {
         let mut e = lock(eng);
         e.cfg.decrypt.restore = None;
-        e.cfg.decrypt.tp.clear();
+        e.cfg.decrypt.tp = left;
+    }
+    save_cfg(eng);
+}
+
+/// Saves the settings now, in turn with the other saves (`config::SAVE_LOCK`): a save of the
+/// main loop that read them a moment earlier must not land last and drop what is needed to
+/// put the proxy and the certificate right after a crash.
+fn save_cfg(eng: &Shared) {
+    let _saving = crate::config::SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let cfg = {
+        let mut e = lock(eng);
+        if e.sim {
+            return;
+        }
         e.take_cfg_for_save()
     };
-    if !lock(eng).sim {
-        crate::config::save(&cfg);
-    }
+    crate::config::save(&cfg);
 }
 
 /// Ends the running session (if any). Returns the session that ended.
@@ -1320,6 +1424,14 @@ fn demo_entries(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_json_still_hides_secrets() {
+        let (t, n) = mask_json_text(r#"{"user": "ann", "password" : "hunter2", "pin":1234, "note": "the \"token\": x", "api_key": "abc"#);
+        assert_eq!(n, 3, "{t}");
+        assert!(!t.contains("hunter2") && !t.contains("1234") && !t.contains("abc") && t.contains("\"ann\""), "{t}");
+        assert!(t.contains("the \\\"token\\\": x"), "text inside a value is not a key: {t}");
+    }
 
     fn run(chunks: &[&[u8]], req: bool, methods: &Arc<Mutex<VecDeque<String>>>) -> Vec<Ev> {
         let mut r = Reader::new(req, methods.clone());
@@ -1427,7 +1539,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let me = std::env::current_exe().unwrap().display().to_string().to_lowercase();
-        let ctx = Arc::new(Ctx { exe: me, port, ca, client: upstream, pinned: Mutex::new(HashSet::new()) });
+        let ctx = Arc::new(Ctx { exe: me, port, ca, client: upstream, pinned: Mutex::new(HashSet::new()), eng: None });
         let stop = launch(listener, ctx).unwrap();
         clear_log();
         let mut roots = rustls::RootCertStore::empty();

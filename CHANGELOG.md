@@ -2,6 +2,35 @@
 
 All notable changes to Kestryl are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.5] - 2026-12-21
+
+A full review of Kestryl: security holes closed, and blocks, limits and filters that keep working in every case.
+
+### Security
+- **HTTPS decryption no longer lets blocked programs out.** During a session every program that follows Windows' proxy setting connects through Kestryl, and Kestryl itself is never blocked, so a blocked program, Cut off, *Only one program online* and *Ask before connecting* did not apply to them. The proxy now applies them itself: a blocked program gets no connection, and in Ask mode the program is asked about.
+- **A changed settings file can no longer steer Kestryl as administrator.** config.json lives in your user folder, where any program you run can edit it. A planted value could make Kestryl delete any trusted root certificate (an antivirus' or a company's) or change or delete any Windows Firewall rule. Kestryl now only ever removes its own certificate and changes its own rules.
+- **Nothing hides in Kestryl's ad-blocking section of the hosts file.** The security check skipped that section, so a line such as `1.2.3.4 mybank.com` written inside it was never reported. Every line there that Kestryl did not write is checked now.
+- **A program named like a call app is checked like any other.** A spy tool called `zoom.exe` or `chrome.exe` in Temp got only a quiet notice when it turned on the camera or microphone. Call and browser names count only in Program Files or Windows, or with a valid signature.
+- **Ask before connecting checks updates.** A new version of an allowed program is let through only when it is validly signed, by the same publisher as the version allowed before; a look-alike folder name is asked about.
+- **Passwords hidden in more places.** Peek hides mail logins (SMTP `AUTH LOGIN`/`AUTH PLAIN`, IMAP `LOGIN`); HTTPS decryption hides secrets in JSON cut off at the size limit, reads form uploads correctly and caps unpacked bodies.
+
+### Fixed
+- **Timed blocks always end.** A removal that failed (or ran without administrator rights) forgot the end time, so the block stayed for good. It is tried again every 5 minutes.
+- **Data limits block when they say so.** Without administrator rights a limit said "blocked" when nothing was; a failed block was never tried again; raising a limit did not lift its block. Traffic to trusted, hidden destinations now counts towards Data use, and a wrong PC clock no longer starts a new period.
+- **Website blocks.** An address update could put back a rule you had just removed; addresses from the hosts file (0.0.0.0, 127.0.0.1) and local network addresses were added to the block.
+- **Ask before connecting and Only one program online.** One allowed program missing (being updated, or on a USB drive) broke the filters for all; a program whose block ended stayed held back; stopping *Only one program* when the filters failed left Kestryl thinking it was off.
+- **Settings.** One unreadable value reset every setting, and a locked file was taken for a first run. The bad file is kept as config.bad.json and the rest is read. Saves of HTTPS decryption can no longer be overtaken by an older copy.
+- **Signatures.** A program replaced by another file kept the old file's verdict; a failed or hung check stopped later ones.
+- **Restart as administrator** waits for the old copy to quit, so it can no longer end with no Kestryl at all.
+- **Ad blocking.** A section without its end line no longer deletes your own hosts lines; a failed write of your change is retried at once.
+- **Alerts.** A note that turns into a warning pops up; no false "monitoring stopped" when quitting; no false "firewall rules deleted" after an unblock; camera alerts wait for the signature.
+- **Devices.** With more than 2,000 devices the newest was dropped and alerted as new at every scan.
+- **Other.** USB and encrypted drives mounted later get their drive letter; the same IBAN with or without spaces is no clipboard "swap"; Discord PTB and Canary count as Discord; the browser dashboard closes slow connections; kestryl.log is kept under 2 MB.
+- **Window.** Dates older than a day sort correctly; the Trusted filter keeps its text; the program panel no longer shows the previous program's data.
+
+### Changed
+- **Less work while the window is closed to the tray.** The window stopped asking for new data every second and reading the firewall rules every 30 seconds (about 2,900 PowerShell runs a day) while hidden or minimized; it catches up as soon as it opens.
+
 ## [1.9.4] - 2026-12-01
 
 A startup check that works as intended again, and less in kestryl.exe for antivirus to misread.
@@ -173,6 +202,7 @@ The first public release.
 - Setup installs per machine into Program Files.
 - Releases are built by GitHub Actions with SHA-256 checksums and build provenance attestations.
 
+[1.9.5]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.5
 [1.9.4]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.4
 [1.9.3]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.3
 [1.9.2]: https://github.com/HacanAle/Kestryl/releases/tag/v1.9.2

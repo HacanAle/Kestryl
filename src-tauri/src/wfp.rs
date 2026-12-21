@@ -309,13 +309,21 @@ mod imp {
                 Plan::Allow { apps } => (apps, &[], true),
             };
             let mut ids: Vec<Vec<u8>> = Vec::new();
+            let mut skipped = false;
             for a in apps {
                 match app_id(a) {
                     Ok(id) => ids.push(id),
-                    Err(e) if apps.len() == 1 => return Err(e),
-                    Err(e) => log(&format!("wfp: skipped {a}: {e}")),
+                    // "Only one program online" with that one missing would cut everything off.
+                    Err(e) if apps.len() == 1 && matches!(plan, Plan::Only { .. }) => return Err(e),
+                    // An allowed program that is not there now (being updated, on a drive that
+                    // is not open yet) must not stop the ask filters for every other one.
+                    Err(e) => {
+                        skipped = true;
+                        log(&format!("wfp: skipped {a}: {e}"));
+                    }
                 }
             }
+            super::SKIPPED.store(skipped, std::sync::atomic::Ordering::SeqCst);
             let mut folders: Vec<(std::path::PathBuf, u8, usize)> = dirs.iter().map(|d| (std::path::PathBuf::from(d), 3u8, 400usize)).collect();
             if windows {
                 let w = windows_dir();
@@ -468,6 +476,10 @@ pub static GUARD: Mutex<Option<Wfp>> = Mutex::new(None);
 /// back (an ended "only one program online" coming back, say).
 static APPLIED_SEQ: Mutex<u64> = Mutex::new(0);
 
+/// The filters in force left out an allowed program whose file was missing: the same plan is
+/// set again when asked (`Engine::on_held`), instead of being taken as already in force.
+static SKIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Applies `plan`, opening the session if needed. `Plan::Off` closes it (all filters gone).
 /// Tests only: the app goes through `set_seq`.
 #[cfg(all(windows, test))]
@@ -507,7 +519,7 @@ fn apply_locked(g: &mut Option<Wfp>, plan: &Plan, drops: Option<Sender<Blocked>>
             log(&format!("wfp: {e}"));
         }
     }
-    if w.plan == *plan {
+    if w.plan == *plan && !SKIPPED.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
     let r = w.apply(plan);

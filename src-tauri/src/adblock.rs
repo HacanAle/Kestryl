@@ -364,6 +364,10 @@ pub fn due(current: &[u8], names: &[String], last_write: u64, now: u64) -> Resul
 pub fn with_section(current: &[u8], names: &[String]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(current.len() + names.len() * 32);
     let mut inside = false;
+    // Without its end line (cut by hand, or by a security program that removed lines) the
+    // section's end is not known: only its own "0.0.0.0 name" lines go, the user's lines after
+    // it stay.
+    let closed = current.split(|b| *b == b'\n').any(|l| l.trim_ascii().starts_with(b"# <<< Kestryl"));
     for line in current.split_inclusive(|b| *b == b'\n') {
         let t = line.trim_ascii();
         if t.starts_with(b"# >>> Kestryl") {
@@ -374,7 +378,8 @@ pub fn with_section(current: &[u8], names: &[String]) -> Vec<u8> {
             inside = false;
             continue;
         }
-        if !inside {
+        let ours = closed || t.is_empty() || t.starts_with(b"0.0.0.0 ");
+        if !inside || !ours {
             out.extend_from_slice(line);
         }
     }
@@ -615,7 +620,8 @@ mod tests {
         println!("{} names, per list {:?}", names.len(), per.iter().map(|p| (&p.0, p.1)).collect::<Vec<_>>());
         let text = with_section(b"127.0.0.1 localhost\r\n", &names);
         println!("section size {} KB; protected left out: {}", text.len() / 1024, names.iter().filter(|n| protected(n)).count());
-        assert!(errs.is_empty() && names.len() > 30_000);
+        // The default is Peter Lowe's list alone since 1.9.3 (about 3,500 names).
+        assert!(errs.is_empty() && names.len() > 1_000);
     }
 
     #[test]
@@ -723,6 +729,13 @@ mod tests {
 
     fn names(range: std::ops::Range<usize>) -> Vec<String> {
         range.map(|i| format!("n{i:06}.example.com")).collect()
+    }
+
+    #[test]
+    fn a_section_without_its_end_keeps_the_users_lines() {
+        let cur = [BEGIN.as_bytes(), b"\r\n0.0.0.0 ad.example\r\n127.0.0.1 my.lan\r\n".as_slice()].concat();
+        let out = String::from_utf8(with_section(&cur, &[])).unwrap();
+        assert_eq!(out, "127.0.0.1 my.lan\r\n");
     }
 
     #[test]
