@@ -38,6 +38,14 @@ pub fn kind(s: &str) -> Option<&'static str> {
             return Some("eth");
         }
     }
+    // Nano (XNO): "nano_" (or the older "xrb_") and 60 characters of Nano's own base32
+    // alphabet (no 0, 2, l or v), the first one 1 or 3. Always lowercase.
+    const NANO32: &str = "13456789abcdefghijkmnopqrstuwxyz";
+    if let Some(rest) = t.strip_prefix("nano_").or_else(|| t.strip_prefix("xrb_")) {
+        if rest.len() == 60 && matches!(rest.as_bytes()[0], b'1' | b'3') && rest.chars().all(|c| NANO32.contains(c)) {
+            return Some("xno");
+        }
+    }
     for (pre, name) in [("bc1", "btc"), ("ltc1", "ltc")] {
         if let Some(rest) = lower.strip_prefix(pre) {
             if (t == lower || t == t.to_ascii_uppercase()) && (11..=71).contains(&rest.len()) && rest.chars().all(|c| BECH.contains(c)) {
@@ -95,8 +103,14 @@ fn iban_ok(s: &str) -> bool {
 
 /// The form two copies of the same detail share: an IBAN with or without its spaces, and an
 /// address whose letters' case does not matter (0x… and bc1…) are one and the same, not a swap.
+/// So are a Nano address's two prefixes: xrb_… and nano_… with the same rest are one account.
 fn same_form(s: &str, kind: &str) -> String {
     let t: String = s.trim().chars().filter(|c| !c.is_whitespace()).collect();
+    if kind == "xno" {
+        if let Some(rest) = t.strip_prefix("xrb_") {
+            return format!("nano_{rest}");
+        }
+    }
     let no_case = kind == "eth" || kind == "iban" || t.to_ascii_lowercase().starts_with("bc1") || t.to_ascii_lowercase().starts_with("ltc1");
     if no_case { t.to_ascii_lowercase() } else { t }
 }
@@ -260,6 +274,15 @@ mod tests {
         assert_eq!(same_form("DE89 3704 0044 0532 0130 00", "iban"), same_form("DE89370400440532013000", "iban"));
         assert_eq!(same_form("BC1QXY2KGDYGJRSQTZQ2N0YRF2493P83KKFJHX0WLH", "btc"), same_form("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", "btc"));
         assert_ne!(same_form("1BoatSLRHtKNngkdXEeobR76b53LETtpyT", "btc"), same_form("1boatslrhtknngkdxeeobr76b53lettpyt", "btc"), "base58 case matters");
+        assert_eq!(
+            same_form("xrb_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3", "xno"),
+            same_form("nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3", "xno"),
+            "xrb_ and nano_ name the same Nano account"
+        );
+        assert_ne!(
+            same_form("nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3", "xno"),
+            same_form("nano_1t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3", "xno")
+        );
     }
 
     #[test]
@@ -271,6 +294,13 @@ mod tests {
         assert_eq!(kind("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"), Some("btc"));
         assert_eq!(kind("0x71C7656EC7ab88b098defB751B7401B5f6d8976F"), Some("eth"));
         assert_eq!(kind("TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMW"), Some("trx"));
+        assert_eq!(kind("nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"), Some("xno"));
+        assert_eq!(kind("xrb_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"), Some("xno"));
+        assert!(label("xno").starts_with("Nano"), "{}", label("xno"));
+        assert_eq!(kind("nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr"), None, "one character short");
+        assert_eq!(kind("nano_2t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"), None, "must start with 1 or 3");
+        assert_eq!(kind("nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohl3"), None, "l is not in Nano's alphabet");
+        assert_eq!(kind("NANO_3T6K35GI95XU6TERGT6P69CK76OGMITSA8MNIJTPXM9FKCM736XTONCUOHR3"), None, "Nano addresses are lowercase");
         assert_eq!(kind("DE89 3704 0044 0532 0130 00"), Some("iban"));
         assert_eq!(kind("GB82WEST12345698765432"), Some("iban"));
         assert_eq!(kind("GB82WEST12345698765433"), None, "IBAN with a wrong check digit");
@@ -280,5 +310,6 @@ mod tests {
         assert_eq!(kind("ThisIsJustAVeryLongCamelCaseWordWithoutDigits"), None);
         assert_eq!(mask("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"), "bc1qxy…0wlh");
         assert_eq!(mask("DE89 3704 0044 0532 0130 00"), "DE8937…3000");
+        assert_eq!(mask("nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"), "nano_3…ohr3");
     }
 }

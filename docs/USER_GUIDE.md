@@ -301,7 +301,7 @@ Shows what **one** chosen program sends inside its encrypted connections: method
 | Security setting changed | New root certificate (high if its private key is on this PC), Defender real-time protection off, Defender exclusion added, firewall turned off, Kestryl's firewall blocks deleted elsewhere, proxy set, hosts-file entry added, new startup program, service, driver, WMI subscription, Winlogon or IFEO change, replaced accessibility tool, new unknown DNS server, Remote Desktop turned on |
 | Monitoring tampered with | Kestryl's tracing session stopped by another program (Kestryl restarts it); no network events for a minute while 20 MB+ moved |
 | Data sent while you were away | 1 MB+ sent while the screen was locked or the PC unused (low), or an unsigned / temp-folder program or Windows tool sent 512 KB+ then (medium) |
-| Copied wallet or bank number swapped | You copy a crypto wallet address (Bitcoin, Ethereum, Litecoin, Tron, Dogecoin, XRP, Monero, Solana, TON) or an IBAN, and within 3 seconds another program replaces it with a different one of the same kind; also an unsigned or temp-folder program in the background writing one (high) |
+| Copied wallet or bank number swapped | You copy a crypto wallet address (Bitcoin, Ethereum, Litecoin, Tron, Dogecoin, XRP, Monero, Solana, TON, Nano) or an IBAN, and within 3 seconds another program replaces it with a different one of the same kind; also an unsigned or temp-folder program in the background writing one (high) |
 | HTTPS decryption | A decryption session started or ended, the password was set or changed, a wrong password was entered, decryption locked after 5 wrong tries |
 
 ## Settings
